@@ -222,7 +222,8 @@ Issues and pull requests are welcome. Run `npm test` and `npm run typecheck` bef
 
 ## License
 
-MIT. The bundled Plus Jakarta Sans font is under the SIL Open Font License. 
+MIT. The bundled Plus Jakarta Sans font is under the SIL Open Font License.
+
 ## Thanks
 
 crewlead is built on [Sandcastle](https://github.com/mattpocock/sandcastle) by Matt Pocock. Sandcastle creates the sandboxes, runs Claude in them and handles the branches. crewlead adds the lead, the pipeline, the dashboard and the security layers around it.
