@@ -1260,6 +1260,8 @@ function renderPipeline() {
     state.autoPr,
     run ? prAction(run.id) : null,
     run ? stopAction(run.id) : null,
+    // Without this the header never shows "Reading comments" or why it was refused.
+    run ? (state.reviewFix[run.id] ?? null) : null,
     state.expanded,
   ]);
   renderInto(dom.pipelineBody, signature, () => {
