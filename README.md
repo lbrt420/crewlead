@@ -10,6 +10,10 @@ Built on [Sandcastle](https://github.com/mattpocock/sandcastle) by Matt Pocock, 
 
 ![A run in crewlead: the steps on the left, the agent's changes on the right](docs/screenshots/run.png)
 
+**An agent can not quietly change its own rules.** When a branch touches `CLAUDE.md`, CI, build files or lockfiles, crewlead does not push it. It stops, names the files and waits for you. More in [Security](#security).
+
+![A pull request held back because the branch changed CLAUDE.md and a lockfile](docs/screenshots/held-back.png)
+
 > Early work. Expect changes, and read [Security](#security) before you point it at a repo you care about.
 
 ## What you get
@@ -71,10 +75,6 @@ Coding agents run commands. An agent that reads a poisoned issue, web page or pa
 - It never runs code an agent wrote. App builds for the emulator happen in a throwaway container: the source goes in as one commit, only a checked APK comes out.
 - It never trusts a git folder an agent wrote. Every git call on agent data ignores hooks, filters and config from the clone.
 - It never pushes by itself when a branch touches CI, build files, lockfiles, scripts, tool config or agent instructions (`CLAUDE.md`, `.mcp.json`). If the base branch can not be checked, nothing is pushed.
-
-  When that happens the push waits for you, and the run says which files are the reason:
-
-  ![A pull request held back because the branch changed CLAUDE.md and a lockfile](docs/screenshots/held-back.png)
 
 **The dashboard**
 
