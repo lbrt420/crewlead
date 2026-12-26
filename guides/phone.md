@@ -7,12 +7,31 @@ through the device bridge with curl. Every call needs the token:
 B="$AGENT_BRIDGE_URL"; H="authorization: Bearer $AGENT_BRIDGE_TOKEN"
 ```
 
-1. Start the backend first (step 1 above), then build the branch's app:
-   `curl -s -XPOST -H "$H" $B/app/build` (takes 2 to 5 minutes). It builds
-   HEAD of your branch, installs it and opens it, pointed at your backend.
-   `ok:false` with `build_files_changed` or `phone_busy`: mark the app steps
-   `human` with that reason. `build_failed`: that is a failed check, with the
-   error as evidence.
+1. Start the backend first (step 1 above), commit your work, then build the
+   branch's app: `curl -s -m 1500 -XPOST -H "$H" $B/app/build`. It builds the
+   last commit of your branch in a locked down build container (not in your
+   sandbox, not on the host), installs the app fresh and opens it, pointed at
+   your backend. The first build of an issue downloads every package and can
+   take 10 to 15 minutes. Later ones take 2 to 5. Wait for the answer, do not
+   call it twice at once.
+   - Only committed files are built. The branch may change build files
+     (`pubspec.yaml`, Gradle files, `android/`) like any other file. Git LFS
+     files and submodules are not part of the build.
+   - Each build is a fresh install: the app's data is gone, so sign in again.
+   - `ok:false` tells you what to do through `error`:
+     - `build_failed`: the build ran and broke, or left no valid APK. The
+       message is the end of the build output. Your own change is the first
+       suspect: fix it, commit and build again. If it still fails, that is a
+       failed check, with the error as evidence.
+     - `build_timeout`: the build hit its time limit. Build once more (the
+       packages are cached now). If it happens again, mark the app steps
+       `human` with that reason.
+     - `phone_busy`: another run has the phone. Wait a few minutes and try
+       again, at most 3 times, then mark the app steps `human`.
+     - `build_unavailable`: the PC's build setup is missing or broken (the
+       message says what). You can not fix it: mark the app steps `human`
+       with the message.
+     - `build_stopped`: the run is ending. Stop.
 2. Start recording before you walk: `curl -s -XPOST -H "$H" $B/record/start`.
    Stop it when the app steps are done: `curl -s -XPOST -H "$H" $B/record/stop`.
 3. Narrate for the owner, who watches the video later with your voice over:

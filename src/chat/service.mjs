@@ -16,6 +16,9 @@ export const MESSAGE_MAX = 8000;
 const SCOPE_TAG = { backend: "BACKEND", web: "WEB", app: "APP", "full stack": "FULL STACK" };
 const ENDED = new Set(["done", "failed", "blocked", "stopped"]);
 
+const ISSUE_TEXT_MAX = 30_000;
+
+const attemptKey = (run) => `${run.id}@${run.startedAt}`;
 const taggedTitle = (plan) => `[${SCOPE_TAG[plan.scope]}] ${plan.title}`;
 
 const OUTCOME = {
@@ -47,9 +50,11 @@ export class ChatService {
   // returns { id, url }. Null when there is no tracker.
   // settled(run): its process is gone, so its PR and cleanup are finished too.
   // stopRunners(ids) ends programs on this computer and returns { id: outcome }.
-  constructor({ store, engine, startRun, stopRunners = null, fileIssue = null, settled = () => true }) {
-    Object.assign(this, { store, engine, startRun, stopRunners, fileIssue, settled });
+  // issueText(runId): the task the agents of a run got, or null.
+  constructor({ store, engine, startRun, stopRunners = null, fileIssue = null, settled = () => true, issueText = async () => null }) {
+    Object.assign(this, { store, engine, startRun, stopRunners, fileIssue, settled, issueText });
     this.answering = new Set();
+    this.leading = Promise.resolve();
   }
 
   async open({ kind = "feature", title, text }) {
@@ -70,6 +75,50 @@ export class ChatService {
       c.spokeAt = new Date().toISOString();
     });
     return this.engine.say(id, { role: "you", text: t });
+  }
+
+  // Agents that started straight from an issue: their lead reads it and speaks
+  // first.
+  async runStarted(run) {
+    const { chat } = await this.leadOf(run);
+    await this.store.update(chat.id, (c) => void (c.ownAttempts = 0));
+    await this.engine.say(chat.id, { role: "event", runId: run.id, text: `Agents started straight from ${run.id}`, issueText: await this.taskOf(run) });
+    return chat;
+  }
+
+  // The owner speaks to the lead of a run. One that never had a lead gets it now.
+  async sendToRun(run, text) {
+    clean(text);
+    const { chat, isNew } = await this.leadOf(run);
+    // Waits for the owner's words below, so the lead answers both at once.
+    if (isNew) await this.store.add(chat.id, { role: "event", runId: run.id, text: `The lead joins ${run.id}. The run is ${run.status}.`, issueText: await this.taskOf(run) });
+    await this.send(chat.id, text);
+    return chat;
+  }
+
+  async taskOf(run) {
+    return (await this.issueText(run.id))?.slice(0, ISSUE_TEXT_MAX) ?? null;
+  }
+
+  // One feature, one chat: a run goes to the chat that already leads it, else
+  // to the one that filed its issue, else to a new one. In a line, so two
+  // requests never open two chats for the same run.
+  leadOf(run) {
+    const next = this.leading.then(async () => {
+      const chats = (await this.store.list()).filter((c) => c.kind === "feature");
+      const known = chats.find((c) => c.runId === run.id);
+      if (known) return { chat: known, isNew: false };
+      const chat = chats.find((c) => !c.runId && c.filed?.issueId === run.id) ?? (await this.store.create({ kind: "feature", title: run.title.replace(/^\[[^\]]*\]\s*/, "") }));
+      await this.store.update(chat.id, (c) => {
+        c.runId = run.id;
+        if (c.filed) c.plan = { ...c.filed, status: "approved" };
+        // How it ended is no news to a lead that joins afterwards.
+        if (ENDED.has(run.status)) c.reported = attemptKey(run);
+      });
+      return { chat, isNew: true };
+    });
+    this.leading = next.catch(() => {});
+    return next;
   }
 
   // approve: file the issue and start. file: only file it. start: start what
@@ -176,7 +225,7 @@ export class ChatService {
     for (const chat of await this.store.list()) {
       const run = chat.runId ? byId.get(chat.runId) : null;
       if (!run || !ENDED.has(run.status) || !this.settled(run)) continue;
-      const key = `${run.id}@${run.startedAt}`;
+      const key = attemptKey(run);
       if (chat.reported === key) continue;
       await this.store.update(chat.id, (c) => void (c.reported = key));
       await this.engine.say(chat.id, {

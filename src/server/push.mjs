@@ -6,7 +6,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { config, configDir } from "../config.mjs";
+import { config, configDir, demo } from "../config.mjs";
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 
@@ -34,23 +34,51 @@ export function isPushEndpoint(endpoint) {
   }
 }
 
-let keysPromise;
-function loadKeys() {
-  keysPromise ??= (async () => {
+// The signing key. Reading never writes: a plain GET must not create state.
+// The key is made when the server starts, or when a device subscribes.
+export class VapidKeys {
+  #made = null;
+
+  /** @param {string | null} file null keeps the key in memory (demo). */
+  constructor(file) {
+    this.file = file;
+    this.keys = null;
+  }
+
+  async read() {
+    if (this.keys || !this.file) return this.keys;
     try {
-      const { privateJwk } = JSON.parse(await readFile(KEY_FILE, "utf8"));
-      return toKeys(privateJwk);
+      const { privateJwk } = JSON.parse(await readFile(this.file, "utf8"));
+      this.keys = toKeys(privateJwk);
     } catch {
+      // Missing or unreadable: there is no key until ensure() makes one.
+    }
+    return this.keys;
+  }
+
+  ensure() {
+    this.#made ??= (async () => {
+      const existing = await this.read();
+      if (existing) return existing;
       const { privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
       const privateJwk = privateKey.export({ format: "jwk" });
-      await mkdir(path.dirname(KEY_FILE), { recursive: true });
-      await writeFile(KEY_FILE, JSON.stringify({ privateJwk }), { mode: 0o600 });
-      await chmod(KEY_FILE, 0o600);
-      return toKeys(privateJwk);
-    }
-  })();
-  return keysPromise;
+      if (this.file) {
+        await mkdir(path.dirname(this.file), { recursive: true });
+        await writeFile(this.file, JSON.stringify({ privateJwk }), { mode: 0o600 });
+        await chmod(this.file, 0o600);
+      }
+      this.keys = toKeys(privateJwk);
+      return this.keys;
+    })();
+    // A failed write must not be remembered: the next call tries again.
+    this.#made.catch(() => (this.#made = null));
+    return this.#made;
+  }
 }
+
+const vapid = new VapidKeys(demo ? null : KEY_FILE);
+
+export const ensurePushKeys = () => vapid.ensure();
 
 function toKeys(privateJwk) {
   const privateKey = createPrivateKey({ key: privateJwk, format: "jwk" });
@@ -60,12 +88,13 @@ function toKeys(privateJwk) {
   return { privateKey, publicKey: b64url(raw) };
 }
 
+/** The public key, or null when no key was made yet. Never creates one. */
 export async function publicKey() {
-  return (await loadKeys()).publicKey;
+  return (await vapid.read())?.publicKey ?? null;
 }
 
 async function vapidHeader(endpoint) {
-  const { privateKey, publicKey: pub } = await loadKeys();
+  const { privateKey, publicKey: pub } = await vapid.ensure();
   const header = b64url(JSON.stringify({ typ: "JWT", alg: "ES256" }));
   const payload = b64url(
     JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: SUBJECT }),

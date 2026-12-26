@@ -29,6 +29,7 @@ not visible to you; the commit messages carry their decisions and checks.
 ## Walkthrough results (real requests against the running branch)
 
 One entry per round; a later round ran after fixes for the earlier one.
+{{SKIPPED}}
 
 ```json
 {{WALKTHROUGH}}

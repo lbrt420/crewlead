@@ -1,5 +1,5 @@
-// The Chat view: one conversation per feature with the lead, plus general
-// chats. What the lead writes goes through renderMarkdown, never into HTML.
+// The conversations with the lead: the Chat view, and the Lead tab of a run.
+// Both show the same one thread, which moves to where it is needed. What the lead writes goes through renderMarkdown, never into HTML.
 
 import { renderMarkdown } from "./run-body.js";
 import { isWalked, library, NOT_WALKED, stepsLine, workflowSelect } from "./workflows.js";
@@ -46,10 +46,13 @@ export function setupChat({ getRun, openRun, announce }) {
   };
 
   let visible = false;
+  // The run whose Lead tab shows the thread; null while the Chat view has it.
+  let besideRun = null;
   let allowed = true;
   let list = null;
   let listError = null;
-  // "new:feature", "new:general" or a chat id; null shows the list on phones.
+  // "new:feature", "new:general", "run:<id>" for a run that has no chat yet, or
+  // a chat id; null shows the list on phones.
   let open = null;
   let thread = null;
   let sending = false;
@@ -67,22 +70,32 @@ export function setupChat({ getRun, openRun, announce }) {
   const drafts = new Map();
   const timers = [];
 
-  const isNew = () => open?.startsWith("new:");
+  const isNew = () => Boolean(open?.includes(":"));
   const kind = () => (isNew() ? open.slice(4) : thread?.chat.kind ?? "feature");
+  const chatOfRun = (runId) => list?.find((c) => c.kind === "feature" && c.runId === runId) ?? null;
+  // Per chat, the last answer of the lead that was on screen. Answers from
+  // before this page was opened count as read.
+  const read = new Map();
 
   // ---------- data ----------
 
   async function pollList() {
-    if (!visible || document.hidden) return;
+    if (document.hidden) return;
     try {
-      list = await api("/api/chats");
+      const got = await api("/api/chats");
+      for (const c of got) if (list === null || (visible && c.id === open)) read.set(c.id, c.leadAt);
+      list = got;
       listError = null;
       allowed = true;
     } catch (err) {
       if (err.status === 403) allowed = false;
       listError = err.message;
     }
+    if (!visible) return;
     renderList();
+    // The run got its chat meanwhile, here or on another device.
+    if (open?.startsWith("run:") && chatOfRun(besideRun) && !sending) go(chatOfRun(besideRun).id);
+    else if (isNew()) renderThread();
   }
 
   let threadBusy = false;
@@ -94,6 +107,7 @@ export function setupChat({ getRun, openRun, announce }) {
     try {
       const got = await api(`/api/chats/${id}?after=${thread?.next ?? 0}`);
       if (mine !== visit) return;
+      read.set(id, got.chat.leadAt ?? null);
       const hadLead = thread !== null;
       const fresh = got.messages;
       thread = { chat: got.chat, activity: got.activity, next: got.next, messages: [...(thread?.messages ?? []), ...fresh], lost: null };
@@ -155,8 +169,9 @@ export function setupChat({ getRun, openRun, announce }) {
 
   function runStrip() {
     const run = thread?.chat?.runId ? getRun(thread.chat.runId) : null;
-    dom.strip.hidden = !run;
-    if (!run) return;
+    // Beside a run its steps are already on screen.
+    dom.strip.hidden = !run || besideRun !== null;
+    if (dom.strip.hidden) return;
     renderInto(dom.strip, JSON.stringify([run.id, run.status, run.outcome, run.iteration, run.phases.map((p) => [p.key, p.status])]), () => {
       const now = run.phases.find((p) => p.status === "running") ?? run.phases.find((p) => p.status === "failed");
       const word =
@@ -299,6 +314,9 @@ export function setupChat({ getRun, openRun, announce }) {
   }
 
   function welcome() {
+    if (besideRun) {
+      return h("div", { class: "chat-welcome" }, h("h2", null, "Talk to the lead"), h("p", null, "Ask how it is going, or say what should be different. The lead passes it on to the agents."));
+    }
     const general = kind() === "general";
     return h(
       "div",
@@ -350,8 +368,9 @@ export function setupChat({ getRun, openRun, announce }) {
       const action = chat.action?.id === slot.message.actionId ? chat.action : null;
       if (renderInto(slot, JSON.stringify([action, action && answering, action && actionError]), () => actionCard(slot.message))) changed = true;
     }
-    const now = renderInto(dom.now, JSON.stringify([open, thread === null, a, thread?.lost]), () => {
-      if (isNew()) return welcome();
+    const now = renderInto(dom.now, JSON.stringify([open, thread === null, a, thread?.lost, allowed, list === null && !listError]), () => {
+      if (!allowed) return h("p", { class: "chat-line" }, "This login can watch runs but not open chats.");
+      if (isNew() && !(besideRun && list === null && !listError)) return welcome();
       if (!thread) return h("p", { class: "chat-line" }, "Loading");
       return [
         a?.busy ? h("div", { class: "chat-working" }, a.text ? h("div", { class: "chat-lead chat-md" }, renderMarkdown(a.text)) : null, h("p", null, h("span", { class: "chat-pulse", "aria-hidden": "true" }), a.doing)) : null,
@@ -362,9 +381,9 @@ export function setupChat({ getRun, openRun, announce }) {
       if (stick) toEnd();
       else if (added) dom.jump.hidden = nearEnd();
     }
-    dom.form.hidden = gone;
+    dom.form.hidden = gone || !allowed;
     dom.stop.hidden = !a?.busy;
-    dom.input.placeholder = isNew() ? (kind() === "general" ? "Ask the lead" : "Describe the feature") : "Message the lead";
+    dom.input.placeholder = isNew() && !besideRun ? (kind() === "general" ? "Ask the lead" : "Describe the feature") : "Message the lead";
     dom.send.setAttribute("aria-disabled", String(sending || !dom.input.value.trim()));
   }
 
@@ -378,7 +397,9 @@ export function setupChat({ getRun, openRun, announce }) {
     renderThread();
     const from = open;
     try {
-      const answer = isNew() ? await api("/api/chats", { kind: kind(), text: words }) : await api(`/api/chats/${open}/messages`, { text: words });
+      const answer = from.startsWith("run:")
+        ? await api(`/api/runs/${from.slice(4)}/chat`, { text: words })
+        : isNew() ? await api("/api/chats", { kind: kind(), text: words }) : await api(`/api/chats/${open}/messages`, { text: words });
       drafts.delete(from);
       if (open === from) {
         dom.input.value = "";
@@ -386,6 +407,7 @@ export function setupChat({ getRun, openRun, announce }) {
         stick = true;
       }
       if (from.startsWith("new:") && open === from) location.hash = `chat/${answer.id}`;
+      if (from.startsWith("run:") && open === from) go(answer.id);
     } catch (err) {
       // The words stay in the box, so nothing typed is ever lost.
       if (open === from) dom.error.textContent = err.message;
@@ -476,33 +498,74 @@ export function setupChat({ getRun, openRun, announce }) {
   }, { passive: true });
   dom.jump.addEventListener("click", toEnd);
 
-  function show(target) {
-    const next = target === "new" ? "new:feature" : target === "general" ? "new:general" : CHAT_ID.test(target ?? "") ? target : null;
-    if (next === open && visible) return;
-    visible = true;
-    if (next !== open) {
-      open = next;
-      visit++;
-      thread = null;
-      drawn = 0;
-      dom.messages.replaceChildren();
-      planError = null;
-      actionError = null;
-      stick = true;
-      dom.error.textContent = "";
-      dom.input.value = drafts.get(open) ?? "";
-    }
-    renderList();
+  function go(next) {
+    if (next === open) return;
+    // Words typed before the run's chat was known belong to that chat.
+    if (open?.startsWith("run:") && besideRun && !drafts.has(next)) drafts.set(next, dom.input.value);
+    open = next;
+    visit++;
+    thread = null;
+    drawn = 0;
+    dom.messages.replaceChildren();
+    planError = null;
+    actionError = null;
+    stick = true;
+    dom.error.textContent = "";
+    dom.input.value = drafts.get(open) ?? "";
     renderThread();
     grow();
-    if (isNew() && !matchMedia("(pointer: coarse)").matches) dom.input.focus();
-    if (!timers.length) timers.push(setInterval(pollList, LIST_POLL_MS), setInterval(pollThread, THREAD_POLL_MS));
+    void pollThread();
+  }
+
+  function appear(host) {
+    visible = true;
+    if (dom.thread.parentElement !== host) host.append(dom.thread);
+    if (!timers.length) timers.push(setInterval(pollThread, THREAD_POLL_MS));
     void pollList();
     void pollThread();
   }
 
+  function show(target) {
+    const next = target === "new" ? "new:feature" : target === "general" ? "new:general" : CHAT_ID.test(target ?? "") ? target : null;
+    if (next === open && visible && !besideRun) return;
+    besideRun = null;
+    go(next);
+    appear(dom.view);
+    renderList();
+    renderThread();
+    grow();
+    // A box that was hidden or moved forgot where it was scrolled to.
+    if (stick) toEnd();
+    if (isNew() && !matchMedia("(pointer: coarse)").matches) dom.input.focus();
+  }
+
+  // Called on every render of the page, so it only acts on a change.
+  function showBeside(runId, host) {
+    if (visible && besideRun === runId) return;
+    // Leaving one run for another: its words stay with it.
+    besideRun = null;
+    go(chatOfRun(runId)?.id ?? `run:${runId}`);
+    besideRun = runId;
+    appear(host);
+    renderThread();
+    grow();
+    if (stick) toEnd();
+  }
+
+  // For the Lead tab: what the owner would miss while looking elsewhere.
+  function leadBadge(runId) {
+    const c = chatOfRun(runId);
+    if (!c) return null;
+    if (c.leadAt && c.leadAt > (read.get(c.id) ?? "")) return { tone: "live", text: "" };
+    return c.busy ? { tone: "running", text: "" } : null;
+  }
+
+  setInterval(pollList, LIST_POLL_MS);
+
   return {
     show,
+    showBeside,
+    leadBadge,
     hide() {
       visible = false;
       timers.splice(0).forEach(clearInterval);

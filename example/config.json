@@ -6,7 +6,17 @@
   "github": "me/my-project",
   "reviewBot": null,
   "sensitivePaths": [],
-  "sandbox": { "install": ["npm ci"], "mounts": [] },
+  "sandbox": {
+    "cloneDepth": 1,
+    "stepMinutes": 60,
+    "runMinutes": 240,
+    "diskGb": 20,
+    "minFreeGb": 10,
+    "cleanupDays": 0,
+    "install": ["npm ci"],
+    "mounts": [],
+    "egress": { "enabled": true, "allow": ["registry.npmjs.org", "pub.dev"], "ports": [], "credential": "oauth" }
+  },
   "services": { "mongo": false, "redis": false },
   "web": null,
   "phone": null

@@ -4,7 +4,39 @@
 import { namedSteps } from "../public/workflow-rules.js";
 import { findModel } from "./models.mjs";
 
-export function initialPhases(workflow) {
+// An earlier attempt left code that works enough to build on. A blocked or
+// stopped first attempt left nothing.
+export const wasBuilt = ({ commits, history }) => (commits?.length ?? 0) > 0 && (history ?? []).some((h) => h.status === "done");
+
+/** What an attempt left open. Runs from before this was saved get a careful guess. */
+export const openOf = (run) =>
+  run.open ?? {
+    unreviewed: run.status !== "done" && (run.commits?.length ?? 0) > 0,
+    attention: (run.phases ?? []).filter((p) => p.key.startsWith("custom") && p.status === "failed").map((p) => p.key),
+  };
+
+/**
+ * The steps a new attempt leaves out, as keys. `wanted` names the steps it
+ * needs; without it everything runs but a plan that is there already.
+ */
+export function stepsToSkip(workflow, wanted, { built, plan }) {
+  const steps = namedSteps(workflow.steps);
+  if (!wanted) return built && plan ? steps.filter((s) => s.kind === "plan").map((s) => s.key) : [];
+  const keep = new Set();
+  for (const name of wanted) {
+    const word = name.trim().toLowerCase();
+    // These two always run; naming them asks for nothing.
+    if (word === "setup" || word === "pull request") continue;
+    const step = steps.find((s) => s.label.toLowerCase() === word || s.key === word);
+    if (!step) throw new Error(`This run has no step "${name}". Its steps: ${steps.map((s) => s.label).join(", ")}.`);
+    keep.add(step.key);
+  }
+  if (!keep.size) throw new Error(`Name at least one step: ${steps.map((s) => s.label).join(", ")}.`);
+  if (!built && !keep.has("implement")) throw new Error("No attempt finished building this yet, so Implement has to run.");
+  return steps.filter((s) => !keep.has(s.key)).map((s) => s.key);
+}
+
+export function initialPhases(workflow, skip = []) {
   return [
     { key: "setup", label: "Setup" },
     ...namedSteps(workflow.steps),
@@ -12,7 +44,7 @@ export function initialPhases(workflow) {
   ].map(({ key, label, model, agent }) => ({
     key,
     label,
-    status: "pending",
+    status: skip.includes(key) ? "skipped" : "pending",
     model: findModel(model)?.short ?? null,
     agent: agent ?? null,
     round: 1,

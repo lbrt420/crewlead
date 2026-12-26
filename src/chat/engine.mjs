@@ -31,9 +31,9 @@ export function promptFrom(messages) {
     .filter(heard)
     .map((m) => {
       if (m.role === "you") return m.text;
-      // Agents may quote anything; they must not close the tag and speak as the portal.
-      const agent = m.agentText ? `\n<agent_text>\n${m.agentText.replaceAll("<", "&lt;")}\n</agent_text>` : "";
-      return `<portal_event>\n${m.text}\n</portal_event>${agent}`;
+      // Agents and issues may quote anything; they must not close the tag and speak as the portal.
+      const quoted = (tag, words) => (words ? `\n<${tag}>\n${words.replaceAll("<", "&lt;")}\n</${tag}>` : "");
+      return `<portal_event>\n${m.text}\n</portal_event>${quoted("issue_text", m.issueText)}${quoted("agent_text", m.agentText)}`;
     })
     .join("\n\n");
 }

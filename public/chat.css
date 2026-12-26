@@ -646,6 +646,28 @@
   }
 }
 
+/* Beside a run: the panel is the frame, and its tab already names the chat. */
+.tab-panel-lead > .chat-thread {
+  flex: 1;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+
+.tab-panel-lead .chat-head {
+  display: none;
+}
+
+@media (max-width: 960px) {
+  /* The page scrolls here; the chat keeps its own box, like the feed. */
+  .tab-panel-lead > .chat-thread {
+    flex: none;
+    height: min(72dvh, 620px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .chat-steps i,
   .chat-pulse {

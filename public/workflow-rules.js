@@ -68,7 +68,7 @@ export function namedSteps(steps) {
   });
 }
 
-/** How often Implement to Walkthrough may run in all. */
-export const roundsOf = (w) => (w.steps.some((s) => s.kind === "walkthrough") ? w.fixRounds + 1 : 1);
+/** How often Implement to Walkthrough may run in all. `skip`: keys this attempt leaves out. */
+export const roundsOf = (w, skip = []) => (w.steps.some((s) => s.kind === "walkthrough") && !skip.includes("walkthrough") ? w.fixRounds + 1 : 1);
 
 export const stepsLine = (w) => namedSteps(w.steps).map((s) => s.label).join(", ");

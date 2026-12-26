@@ -14,6 +14,7 @@ import { createServer as createHttpServer, request as httpRequest, type Server a
 import { connect } from "node:net";
 import path from "node:path";
 import { config, hostPath } from "../config.mjs";
+import { hostEnv } from "./host-env.mts";
 
 const CHROME = config.web?.chrome ?? "/usr/bin/google-chrome";
 const PUPPETEER_FROM = config.web?.puppeteerFrom ? hostPath(config.web.puppeteerFrom) : path.resolve(import.meta.dirname, "../../node_modules/");
@@ -125,6 +126,8 @@ export function createWebDriver(o: {
     const b = await puppeteer.launch({
       executablePath: CHROME,
       headless: "new",
+      // Chrome renders agent written pages: it gets no secrets from this process.
+      env: hostEnv("chrome"),
       args: [
         `--proxy-server=http://127.0.0.1:${proxyPort}`,
         // "<-loopback>" makes localhost go through the proxy too.

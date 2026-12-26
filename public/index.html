@@ -126,6 +126,9 @@
           <section class="run-body panel" id="run-body" aria-label="Run details">
             <div class="tabs" id="run-tabs" role="tablist" aria-label="Run details"></div>
 
+            <!-- chat.js moves the thread of the Chat view in here. -->
+            <div class="tab-panel tab-panel-lead" id="panel-lead" role="tabpanel" aria-labelledby="tab-lead" hidden></div>
+
             <div class="tab-panel tab-panel-activity" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity">
               <div class="feed-wrap">
                 <div class="feed" id="feed" role="log" aria-live="off" aria-label="Activity feed" tabindex="0"></div>
@@ -134,28 +137,6 @@
                   Jump to latest
                 </button>
               </div>
-              <form class="notes" id="notes" novalidate hidden>
-                <label class="sr-only" for="note-input">Note for the agents</label>
-                <div class="notes-box">
-                  <textarea
-                    class="notes-input"
-                    id="note-input"
-                    rows="2"
-                    maxlength="1000"
-                    placeholder="Write a note for the agents"
-                    aria-describedby="note-hint note-error"
-                  ></textarea>
-                  <button class="btn btn-primary notes-send" id="note-send" type="submit">
-                    <span data-icon="send" aria-hidden="true"></span>
-                    <span id="note-send-label">Send</span>
-                  </button>
-                </div>
-                <div class="notes-foot">
-                  <p class="notes-hint" id="note-hint">Notes reach the next step that starts, not the one working now.</p>
-                  <span class="notes-count" id="note-count" aria-hidden="true"></span>
-                </div>
-                <p class="notes-error" id="note-error" role="alert"></p>
-              </form>
             </div>
 
             <div class="tab-panel tab-scroll" id="panel-plan" role="tabpanel" aria-labelledby="tab-plan" tabindex="0" hidden></div>
@@ -247,7 +228,7 @@
         <div class="view view-list" id="view-agents" hidden>
           <header class="section-head">
             <h1>Agents</h1>
-            <p class="flow">Every agent session, newest first</p>
+            <p class="flow">The issues in progress and who works on them</p>
           </header>
           <div class="list" id="agents-list"></div>
         </div>
@@ -332,6 +313,15 @@
         </div>
       </main>
     </div>
+
+    <!-- Shown by pairing.js while the server answers 401: nothing behind it loads. -->
+    <section class="locked" id="locked" aria-label="Pair this browser" hidden>
+      <div class="locked-brand">
+        <img class="brand-logo" src="/logo.svg" alt="" width="30" height="30" />
+        <span class="brand-name">crewlead</span>
+      </div>
+      <div class="locked-body" id="locked-body"></div>
+    </section>
 
     <dialog
       class="sheet"

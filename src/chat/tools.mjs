@@ -8,6 +8,7 @@ import { countOwnAttempt } from "./service.mjs";
 
 export class ToolError extends Error {}
 
+export const NOTE_MAX = 1000;
 const SCOPES = ["backend", "web", "app", "full stack"];
 const str = (description) => ({ type: "string", description });
 const list = (description) => ({ type: "array", items: { type: "string" }, minItems: 1, maxItems: 40, description });
@@ -55,12 +56,20 @@ const TOOLS = {
   note_to_agents: {
     kinds: ["feature"],
     description: "Pass a note to this feature's running agents. The next step that starts reads it.",
-    inputSchema: obj({ text: str("The note.") }, ["text"]),
+    inputSchema: obj({ text: str(`The note, at most ${NOTE_MAX} characters.`) }, ["text"]),
   },
   request_changes: {
     kinds: ["feature"],
     description: "Start another attempt on the same branch after the run ended. Use it for what the owner asked for or to finish the agreed plan, never for new work.",
-    inputSchema: obj({ text: str("Exactly what to change.") }, ["text"]),
+    inputSchema: obj(
+      {
+        text: str("Exactly what to change or try."),
+        steps: list(
+          "Names of the only steps this attempt needs, as run_status lists them. Start as late as is reasonable and leave out what adds nothing: only try it again is Walkthrough and Report; a fix is Implement, Review, Walkthrough and Report; Plan only when the approach itself changes. Changed code should be reviewed and tried, or the pull request waits for the owner's look. If the walkthrough finds problems, Implement to Walkthrough run by themselves. Code that was not reviewed yet needs Review, and a step that asked for the owner has to run again once that is settled. Report keeps the owner's page up to date.",
+        ),
+      },
+      ["text", "steps"],
+    ),
   },
   stop_run: { kinds: ["feature"], description: "Stop this feature's running agents.", inputSchema: obj({}) },
   start_feature_chat: {
@@ -194,7 +203,9 @@ export async function callTool(deps, chatId, name, rawArgs) {
   }
   if (!chat.runId) throw new ToolError("No agents have started for this feature yet");
   if (name === "note_to_agents") {
-    await deps.runs.note(chat.runId, args.text.slice(0, 1000));
+    // Cut short it would lose words nobody knows are missing.
+    if (args.text.length > NOTE_MAX) throw new ToolError(`Keep the note under ${NOTE_MAX} characters`);
+    await deps.runs.note(chat.runId, args.text);
     return "Noted. The next step that starts reads it.";
   }
   if (name === "request_changes") {
@@ -203,8 +214,9 @@ export async function callTool(deps, chatId, name, rawArgs) {
     if (run?.status === "stopped" && chat.leadStopped !== run.startedAt && !(chat.spokeAt > run.finishedAt)) {
       throw new ToolError("The owner stopped these agents. Ask them before starting again.");
     }
-    await countOwnAttempt(deps.store, chatId, () => deps.runs.continue(chat.runId, args.text));
-    return "A new attempt started. You will be told when it ends.";
+    const next = await countOwnAttempt(deps.store, chatId, () => deps.runs.continue(chat.runId, args.text, args.steps));
+    const labels = (skipped) => (next.phases ?? []).filter((p) => p.agent && (p.status === "skipped") === skipped).map((p) => p.label).join(", ") || "none";
+    return `A new attempt started. Steps: ${labels(false)}. Left out: ${labels(true)}. Tell the owner where it starts. You will be told when it ends.`;
   }
   const run = await deps.runs.get(chat.runId);
   await deps.runs.stop(chat.runId);

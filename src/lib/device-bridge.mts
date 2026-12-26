@@ -2,49 +2,42 @@
 // the host shell: it asks this small HTTP server, which listens only on the
 // host side of the run's own Docker network and wants a per run token.
 //
-// The host builds the agent's branch itself (the sandbox has no Flutter or
-// Android SDK), so a branch that changes build files is refused: Gradle and
-// pub packages run code at build time, on this PC.
+// The app is built from the agent's branch, but never on the host: Gradle and
+// pub packages run code at build time. A throwaway container builds it (see
+// app-build.mts) and the host only installs the APK that comes out.
 
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect, createServer as createTcpServer, type Server as TcpServer } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
-import { baseRef, config, hostPath } from "../config.mjs";
+import { config, dataDir, hostPath } from "../config.mjs";
+import { buildApk, removeBuildContainersSync, resolveBuildSettings } from "./app-build.mts";
+import { hostEnv } from "./host-env.mts";
+import { writeIntoAgentDir } from "./safe-write.mts";
 import { createWebDriver, type WebDriver } from "./web-bridge.mts";
 
 const exec = promisify(execFile);
 
-const phone = { sdk: "~/Android/Sdk", flutter: "~/flutter/bin/flutter", avd: "agent_phone", port: 5560, apiPort: 4000, package: "", ...config.phone };
+const phone = { sdk: "~/Android/Sdk", avd: "agent_phone", port: 5560, apiPort: 4000, package: "", ...config.phone };
 const SDK = hostPath(phone.sdk);
 const ADB = path.join(SDK, "platform-tools", "adb");
 const EMULATOR = path.join(SDK, "emulator", "emulator");
 const AVD = phone.avd;
 const SERIAL = `emulator-${phone.port}`;
 const PACKAGE = phone.package;
-const BUILD_DIR = hostPath("~/.cache/crewlead/build/app");
 // The app inside the phone calls this; adb reverse carries it to the bridge's
 // proxy, which forwards to the backend the walker started in the sandbox.
 const APP_API_PORT = phone.apiPort;
 
-// Anything Gradle, pub or a Dart build hook reads at build time, anywhere in
-// the tree: local path packages (packages/...) carry their own android/.
-const BUILD_SENSITIVE = [
-  /(^|\/)(android|ios|linux|macos|windows)\//,
-  /^packages\//,
-  /(^|\/)pubspec(_overrides)?\.(yaml|lock)$/,
-  /\.gradle(\.kts)?$/,
-  /(^|\/)gradle\.properties$/,
-  /^hooks?\//,
-  /(^|\/)build\.yaml$/,
-  /^tool\//,
-  /(^|\/)analysis_options\.yaml$/,
-  /^l10n\.yaml$/,
-  /^\.dart_tool\//,
-];
+// These programs go on to run or show agent written code, and this process
+// holds secrets in its environment: each gets a small one of its own.
+const ANDROID_ENV = { ANDROID_HOME: SDK, ANDROID_SDK_ROOT: SDK };
+const ADB_ENV = hostEnv("adb", ANDROID_ENV);
+const DOCKER_ENV = hostEnv("docker");
 
 const KEYS: Record<string, string> = {
   back: "KEYCODE_BACK",
@@ -60,10 +53,10 @@ const adb = (args: string[], opts: { timeout?: number; encoding?: "buffer" } = {
     timeout: opts.timeout ?? 30_000,
     maxBuffer: 32 * 1024 * 1024,
     encoding: opts.encoding ?? "utf8",
+    env: ADB_ENV,
   } as never) as unknown as Promise<{ stdout: string & Buffer }>;
 
-const git = async (repoRoot: string, args: string[]) =>
-  (await exec("git", ["-C", repoRoot, ...args], { maxBuffer: 8 * 1024 * 1024 })).stdout.trim();
+const docker = async (args: string[]) => (await exec("docker", args, { env: DOCKER_ENV, timeout: 30_000 })).stdout;
 
 export interface DeviceBridge {
   url: string;
@@ -77,15 +70,30 @@ export interface DeviceBridge {
   // The walker may forget to stop; the run stops it before making the video.
   stopRecording: () => Promise<void>;
   close: () => Promise<void>;
+  // The same for a signal handler, where nothing async survives: the phone,
+  // its port forward and a running build must not outlive a stopped run.
+  closeSync: () => void;
 }
 
 export interface BridgeOptions {
   issueId: string;
+  // The repo the build reads the commit from: the owner's, never a run's
+  // clone, whose `.git` the agent can write to.
   repoRoot: string;
   branch: string;
+  // Brings the agent's commits into `repoRoot` and returns the one to build,
+  // or null when the branch has none yet. May throw with a message for the
+  // agent. Without it the branch is built as `repoRoot` has it.
+  commitToBuild?: () => Promise<string | null>;
   network: string;
+  // The Docker network the app build may use to fetch packages. Without it
+  // the build uses "phone.buildNetwork" from the config, by default bridge.
+  buildNetwork?: string;
+  // Variables for the build container, such as the proxy of `buildNetwork`.
+  buildEnv?: Record<string, string>;
   // Where screenshots for the report go: the sandbox worktree's report folder,
-  // so the reporter agent sees them as plain files.
+  // so the reporter agent sees them as plain files. It must sit directly in
+  // the worktree root: only that last part is checked for planted links.
   reportDir: () => string | null;
   // Latest frame for the dashboard's Live tab.
   liveFile: string;
@@ -98,9 +106,10 @@ export interface BridgeOptions {
 
 export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge> {
   const token = randomBytes(18).toString("hex");
-  const gateway = (
-    await exec("docker", ["network", "inspect", o.network, "-f", "{{(index .IPAM.Config 0).Gateway}}"])
-  ).stdout.trim();
+  // A config mistake should stop the run at its start, not at the first build.
+  const buildSettings = o.phone ? resolveBuildSettings(config.phone, { apiPort: APP_API_PORT, expand: hostPath }) : null;
+  if (o.phone && !/^[A-Za-z][\w.]{0,200}$/.test(PACKAGE)) throw new Error('config "phone.package" must be the app\'s Android package name');
+  const gateway = (await docker(["network", "inspect", o.network, "-f", "{{(index .IPAM.Config 0).Gateway}}"])).trim();
   if (!/^\d+\.\d+\.\d+\.\d+$/.test(gateway)) throw new Error(`No gateway for ${o.network}`);
 
   const narration: { at: number; text: string }[] = [];
@@ -113,6 +122,8 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
   let segment = 0;
   let proxy: TcpServer | null = null;
   let busy = Promise.resolve();
+  let building: AbortController | null = null;
+  let closing = false;
 
   // One request at a time: taps and builds must not interleave.
   const serial = <T,>(fn: () => Promise<T>) => {
@@ -128,7 +139,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     const child = spawn(
       EMULATOR,
       ["-avd", AVD, "-port", String(phone.port), "-no-window", "-no-audio", "-no-boot-anim", "-gpu", "host", "-no-snapshot-save"],
-      { detached: true, stdio: "ignore" },
+      { detached: true, stdio: "ignore", env: hostEnv("emulator", ANDROID_ENV) },
     );
     child.unref();
     for (let i = 0; i < 60; i++) {
@@ -143,7 +154,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
   }
 
   async function sandboxIp() {
-    const raw = (await exec("docker", ["network", "inspect", o.network, "-f", "{{json .Containers}}"])).stdout;
+    const raw = await docker(["network", "inspect", o.network, "-f", "{{json .Containers}}"]);
     const containers = Object.values(JSON.parse(raw) as Record<string, { Name: string; IPv4Address: string }>);
     const box = containers.find((c) => c.Name.startsWith("sandcastle-"));
     if (!box) throw new Error("The sandbox container is not on the run network");
@@ -211,59 +222,76 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     return null;
   }
 
+  async function userPackages() {
+    const out = String((await adb(["shell", "pm", "list", "packages", "-3"])).stdout);
+    return new Set(out.split("\n").map((l) => l.trim().replace(/^package:/, "")).filter((l) => /^[\w.]+$/.test(l)));
+  }
+
   async function build() {
+    // A build that waited in line behind another must not start during close.
+    if (closing) return { ok: false, error: "build_stopped", message: "The build was stopped because the run ended." };
     const busyPhone = await takePhone();
     if (busyPhone) return busyPhone;
-    const sha = await git(o.repoRoot, ["rev-parse", o.branch]);
-    const changed = (await git(o.repoRoot, ["diff", "--name-only", `${baseRef}...${sha}`])).split("\n").filter(Boolean);
-    const risky = changed.filter((f) => BUILD_SENSITIVE.some((re) => re.test(f)));
-    // A symlink would let the asset bundler copy a host file (a key, the
-    // stage .env) into the app, where the walker could read it off screen.
-    const raw = await git(o.repoRoot, ["diff", "--raw", "--no-renames", `${baseRef}...${sha}`]);
-    const links = raw
-      .split("\n")
-      .filter((l) => /^:\d{6} 120000 /.test(l))
-      .map((l) => l.split("\t").pop() ?? "?");
-    if (links.length) {
-      return {
-        ok: false,
-        error: "build_files_changed",
-        message: `The branch adds symlinks, so this PC will not build it: ${links.join(", ")}. Mark app steps for a human.`,
-      };
+    if (!buildSettings) {
+      return { ok: false, error: "build_unavailable", message: "The branch is not ready to build yet. Wait a moment and build again." };
     }
-    if (risky.length) {
-      return {
-        ok: false,
-        error: "build_files_changed",
-        message: `The branch changes build files, so this PC will not build it: ${risky.join(", ")}. Mark app steps for a human.`,
-      };
+    let commit: string | undefined;
+    if (o.commitToBuild) {
+      try {
+        const tip = await o.commitToBuild();
+        if (!tip) return { ok: false, error: "build_failed", message: `The branch ${o.branch} has no commit yet. Commit your work, then build again.` };
+        commit = tip;
+      } catch (err) {
+        o.log(`bridge: the branch could not be brought out to build: ${err instanceof Error ? err.message : String(err)}`);
+        return { ok: false, error: "build_failed", message: err instanceof Error ? err.message : String(err) };
+      }
     }
-    await mkdir(path.dirname(BUILD_DIR), { recursive: true });
-    const exists = await readFile(path.join(BUILD_DIR, ".git"), "utf8").then(() => true, () => false);
-    if (!exists) await git(o.repoRoot, ["worktree", "add", "-f", "--detach", BUILD_DIR, sha]);
-    else {
-      await exec("git", ["-C", BUILD_DIR, "checkout", "-q", "--force", "--detach", sha]);
-      await exec("git", ["-C", BUILD_DIR, "clean", "-q", "-fd", "-e", "build", "-e", ".dart_tool"]);
-    }
-    const flutter = hostPath(phone.flutter);
-    const run = (args: string[]) =>
-      exec(flutter, args, { cwd: BUILD_DIR, timeout: 900_000, maxBuffer: 32 * 1024 * 1024 });
+    // Under the data folder, which no sandbox mounts: the agent can not reach
+    // the APK between the checks and the install.
+    const outDir = path.join(dataDir, "build", o.issueId);
+    building = new AbortController();
+    // Close may have come while this waited for the phone.
+    if (closing) building.abort();
     try {
-      await run(["pub", "get"]);
-      await run(["build", "apk", "--debug", `--dart-define=API_BASE_URL=http://localhost:${APP_API_PORT}`]);
-    } catch (err) {
-      const text = String((err as { stdout?: string; stderr?: string }).stderr || (err as Error).message);
-      return { ok: false, error: "build_failed", message: text.split("\n").slice(-30).join("\n") };
+      const built = await buildApk({
+        issueId: o.issueId,
+        repo: o.repoRoot,
+        branch: o.branch,
+        commit,
+        settings: buildSettings,
+        network: o.buildNetwork,
+        env: o.buildEnv,
+        outDir,
+        signal: building.signal,
+        log: (line) => o.log(`bridge: ${line}`),
+      });
+      if (!built.ok) return built;
+      if (building.signal.aborted) return { ok: false, error: "build_stopped", message: "The build was stopped because the run ended." };
+      await ensurePhone();
+      // Every build container signs with a new debug key, and Android refuses
+      // an update signed by another key. So the old app goes first, which
+      // also means no run starts with app data an earlier branch left behind.
+      await adb(["uninstall", PACKAGE], { timeout: 60_000 }).catch(() => {});
+      const before = await userPackages();
+      await adb(["install", built.apk], { timeout: 180_000 });
+      // The branch decides the APK's package name. Anything but the
+      // configured app must not stay on the phone for later runs.
+      const after = await userPackages();
+      const strays = [...after].filter((p) => p !== PACKAGE && !before.has(p));
+      for (const p of strays) await adb(["uninstall", p], { timeout: 60_000 }).catch(() => {});
+      if (strays.length || !after.has(PACKAGE)) {
+        return { ok: false, error: "build_failed", message: `The build made an app that is not ${PACKAGE}, so it was not kept on the phone. Do not change the app's package name.` };
+      }
+      await connectBackend();
+      await adb(["shell", "am", "force-stop", PACKAGE]);
+      await adb(["shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1"]);
+      const short = built.sha.slice(0, 9);
+      o.log(`bridge: built and launched ${short}`);
+      return { ok: true, sha: built.sha, message: `Built ${short}, installed fresh and launched. The app calls the backend on port ${APP_API_PORT} in your sandbox.` };
+    } finally {
+      building = null;
+      await rm(outDir, { recursive: true, force: true }).catch(() => {});
     }
-    await ensurePhone();
-    await adb(["install", "-r", path.join(BUILD_DIR, "build", "app", "outputs", "flutter-apk", "app-debug.apk")], {
-      timeout: 180_000,
-    });
-    await connectBackend();
-    await adb(["shell", "am", "force-stop", PACKAGE]);
-    await adb(["shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1"]);
-    o.log(`bridge: built and launched ${sha.slice(0, 9)}`);
-    return { ok: true, sha, message: `Built ${sha.slice(0, 9)}, installed and launched. The app calls the backend on port ${APP_API_PORT} in your sandbox.` };
   }
 
   async function screen(): Promise<Buffer> {
@@ -304,6 +332,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     // has no gap and the narration times stay right.
     const child = spawn(ADB, ["-s", SERIAL, "shell", "screenrecord", "--bit-rate", "6000000", "--time-limit", "180", remote], {
       stdio: "ignore",
+      env: ADB_ENV,
     });
     recorder = { child, file, startedAt: Date.now() };
     const index = segment;
@@ -360,13 +389,9 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
   async function saveShot(name: string, png: Buffer) {
     const dir = o.reportDir();
     if (!dir) throw new Error("No report folder yet");
-    await mkdir(dir, { recursive: true });
-    // The folder lives in the agent's worktree: a symlink there must not make
-    // the host write somewhere else.
-    const real = await realpath(dir);
-    const root = await realpath(path.dirname(dir));
-    if (path.dirname(real) !== root) throw new Error("bad_report_dir");
-    await writeFile(path.join(dir, `shot-${name}.png`), png);
+    // The folder lives in the agent's worktree, so a link planted there (the
+    // folder or the file name) must never make the host write somewhere else.
+    await writeIntoAgentDir(dir, `shot-${name}.png`, png);
     return `shot-${name}.png`;
   }
 
@@ -397,7 +422,10 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       raw += chunk;
       if (raw.length > 64 * 1024) throw new Error("Body too large");
     }
-    return raw ? JSON.parse(raw) : {};
+    const parsed: unknown = raw ? JSON.parse(raw) : {};
+    // "null" and "7" are JSON too, and reading a field of null throws.
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Send a JSON object");
+    return parsed as Record<string, unknown>;
   }
 
   const num = (v: unknown, max: number) => {
@@ -518,7 +546,13 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     }
   }
 
-  const server: Server = createServer((req, res) => void handle(req, res));
+  const server: Server = createServer((req, res) => {
+    // A throw outside the route's own try must not take the run down.
+    handle(req, res).catch(() => {
+      if (!res.headersSent) res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "bad_request" }));
+    });
+  });
   await new Promise<void>((r) => server.listen(0, gateway, r));
   const port = (server.address() as { port: number }).port;
   o.log(`bridge: listening on ${gateway}:${port}`);
@@ -539,6 +573,11 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     },
     close: async () => {
       if (liveTimer) clearInterval(liveTimer);
+      // A build still running is stopped, and its container removed, before
+      // the phone is given back.
+      closing = true;
+      building?.abort();
+      await busy;
       await web?.close().catch(() => {});
       await stopRecording().catch(() => {});
       if (holdsPhone) {
@@ -548,6 +587,29 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       }
       await new Promise((r) => server.close(r));
       if (proxy) await new Promise((r) => proxy!.close(r));
+    },
+    closeSync: () => {
+      if (liveTimer) clearInterval(liveTimer);
+      closing = true;
+      building?.abort();
+      const quiet = (what: string, fn: () => void) => {
+        try {
+          fn();
+        } catch (err) {
+          // Each step is tried alone: one that fails must not keep the rest.
+          o.log(`bridge: ${what} failed while stopping: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+        }
+      };
+      // The abort above only reaches the docker client. The container goes here.
+      if (o.phone) quiet("removing the build container", () => removeBuildContainersSync(o.issueId));
+      recorder?.child.kill("SIGKILL");
+      // Chrome goes with this process: puppeteer kills it when the process exits.
+      if (!holdsPhone) return;
+      const adbSync = (args: string[]) => void execFileSync(ADB, ["-s", SERIAL, ...args], { env: ADB_ENV, timeout: 5_000, stdio: "ignore" });
+      quiet("removing the phone's port forward", () => adbSync(["reverse", "--remove-all"]));
+      quiet("stopping the app", () => adbSync(["shell", "am", "force-stop", PACKAGE]));
+      if (recorder) quiet("stopping the recording", () => adbSync(["shell", "pkill", "-INT", "screenrecord"]));
+      quiet("giving the phone back", () => rmSync(lockFile, { force: true }));
     },
   };
 }

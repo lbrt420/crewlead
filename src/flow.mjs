@@ -62,22 +62,52 @@ function roundTask({ round, fixRounds, fixList, continuing, builtBefore, hasPlan
  * Returns { blocked, ready, shippable }.
  *   ready: tried on the running app, all passed, and nothing changed since.
  *   shippable: the same, but steps left for a human are fine.
+ *
+ * skip: keys of steps this attempt does not need. A failed walkthrough still
+ * sends the work through all of Implement to Walkthrough: that is new code.
+ *
+ * open: what earlier attempts left open, kept through act.setOpen(open):
+ *   unreviewed: code no review step has read, attention: keys of steps that
+ *   asked for the owner. Leaving a step out never settles what it left open.
  */
-export async function runFlow({ steps, fixRounds, continuing = false, builtBefore = false, act }) {
+export async function runFlow({ steps, fixRounds, continuing = false, builtBefore = false, skip = /** @type {string[]} */ ([]), open = { unreviewed: false, attention: /** @type {string[]} */ ([]) }, act }) {
+  const skips = (step) => skip.includes(step.key);
   const work = steps.filter((s) => s.kind !== "report");
   const first = work.findIndex(isKind("implement"));
   const walkAt = work.findIndex(isKind("walkthrough"));
   const end = walkAt < 0 ? work.length : walkAt + 1;
-  const rounds = walkAt < 0 ? 1 : fixRounds + 1;
-  const hasPlan = work.some(isKind("plan"));
+  const walks = walkAt >= 0 && !skips(work[walkAt]);
+  const rounds = walks ? fixRounds + 1 : 1;
+  const hasPlan = work.some((s) => s.kind === "plan" && !skips(s));
   // Steps that asked for the owner. A later round may settle it.
-  const attention = new Set();
+  const attention = new Set(open.attention);
+  let unreviewed = open.unreviewed && work.some(isKind("review"));
+  const saveOpen = () => act.setOpen({ unreviewed, attention: [...attention] });
+
+  // Marked before the step runs: one stopped halfway may have committed.
+  async function runStep(step, args) {
+    const at = work.indexOf(step);
+    const before = unreviewed;
+    const reviewable = step.kind !== "review" && work.some(isKind("review")) && ((walkAt >= 0 && at >= walkAt) || work.slice(at + 1).some(isKind("review")));
+    if (reviewable && !before) {
+      unreviewed = true;
+      await saveOpen();
+    }
+    const result = await act.run(step, args);
+    const after = step.kind === "review" ? false : before || (reviewable && result.commits > 0);
+    if (after !== unreviewed) {
+      unreviewed = after;
+      await saveOpen();
+    }
+    return result;
+  }
 
   async function other(step) {
-    const { stdout, commits } = await act.run(step, {});
+    const { stdout, commits } = await runStep(step, {});
     const flag = step.kind === "custom" ? lastTag(stdout, "attention") : null;
     if (flag) attention.add(step.key);
     else attention.delete(step.key);
+    if (step.kind === "custom") await saveOpen();
     const verdict = lastParagraph(stdout, step.kind === "custom" ? 2000 : 600);
     if (step.kind === "custom" && (flag || verdict)) await act.addFinding(step, flag ?? verdict);
     await act.finish(step, flag ? "failed" : "done", (flag ?? verdict)?.slice(0, 600) ?? null);
@@ -91,7 +121,7 @@ export async function runFlow({ steps, fixRounds, continuing = false, builtBefor
     await act.finish(step, text ? "done" : "failed", text ? null : lastParagraph(stdout));
   }
 
-  for (const step of work.slice(0, first)) await (step.kind === "plan" ? plan(step) : other(step));
+  for (const step of work.slice(0, first)) if (!skips(step)) await (step.kind === "plan" ? plan(step) : other(step));
 
   let fixList = [];
   let walk = null;
@@ -105,8 +135,9 @@ export async function runFlow({ steps, fixRounds, continuing = false, builtBefor
     walk = null;
     changedSince = 0;
     for (const step of work.slice(first, end)) {
+      if (round === 1 && skips(step)) continue;
       if (step.kind === "implement") {
-        const { stdout, commits } = await act.run(step, { ROUND_TASK: roundTask({ round, fixRounds, fixList, continuing, builtBefore, hasPlan }) });
+        const { stdout, commits } = await runStep(step, { ROUND_TASK: roundTask({ round, fixRounds, fixList, continuing, builtBefore, hasPlan }) });
         const said = lastParagraph(stdout);
         // A change request that needs no code ("walk it again on the phone")
         // goes on with the code built earlier.
@@ -125,7 +156,7 @@ export async function runFlow({ steps, fixRounds, continuing = false, builtBefor
         await other(step);
         continue;
       }
-      const { stdout, commits } = await act.run(step, {});
+      const { stdout, commits } = await runStep(step, {});
       changedSince += commits;
       walk = parseWalkthrough(stdout);
       if (!walk) {
@@ -140,7 +171,7 @@ export async function runFlow({ steps, fixRounds, continuing = false, builtBefor
         fixList = walk.issues.length ? walk.issues : walk.checks.filter((c) => c.result === "fail").map((c) => `${c.step}: ${c.evidence}`);
       }
     }
-    if (walkAt < 0 || walk?.pass) {
+    if (!walks || walk?.pass) {
       complete = true;
       break;
     }
@@ -148,11 +179,12 @@ export async function runFlow({ steps, fixRounds, continuing = false, builtBefor
 
   // What comes after the walkthrough builds on a change that works.
   for (const step of work.slice(end)) {
+    if (skips(step)) continue;
     if (complete) changedSince += await other(step);
     else await act.finish(step, "skipped", null);
   }
 
-  const shippable = Boolean(walk?.pass) && !changedSince && !attention.size;
+  const shippable = Boolean(walk?.pass) && !changedSince && !unreviewed && !attention.size;
   // A step left for a human means a person must look before the PR.
   const ready = shippable && walk.checks.some((c) => c.result === "pass") && !walk.checks.some((c) => c.result === "human");
   return { blocked, ready, shippable };

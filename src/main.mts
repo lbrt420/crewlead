@@ -1,6 +1,9 @@
 // One issue per run, in one Docker sandbox on branch agent/<issue-id> from the
 // base branch, through the steps of its workflow (see flow.mjs), then the PR.
 //
+// The sandbox works in a clone made for this run (see lib/run-clone.mjs), never
+// in the owner's repo. The host fetches the agent branch out of it.
+//
 // Usage:
 //   npm run agent -- ABC-123
 //   npm run agent -- ABC-123 --workflow="Quick fix"
@@ -14,25 +17,31 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { constants } from "node:fs";
-import { cp, lstat, mkdir, open, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import * as sandcastle from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { namedSteps } from "../public/workflow-rules.js";
 import { RunState, type PhaseKey, type Workflow } from "./run-state.mts";
-import { baseRef, branchFor, extraSandboxKeys, config, configText, dataDir, hostPath, issueIdRe, sandboxEnv, toolDir } from "./config.mjs";
+import { BUILD_ALLOW_DEFAULT, baseRef, branchFor, config, configText, dataDir, hostPath, issueIdRe, sandboxEnv, toolDir } from "./config.mjs";
 import { runFlow } from "./flow.mjs";
 import { findModel } from "./models.mjs";
-import { scopeOf } from "./pipeline.mjs";
+import { scopeOf, wasBuilt } from "./pipeline.mjs";
 import { WorkflowStore } from "./workflows.mjs";
 import { pushAndOpenPr } from "./pr.mjs";
 import { readSettings } from "./settings.mjs";
 import { EventLog, Notes, notesBlock } from "./lib/events.mts";
-import { startServices, stopServicesSync, type RunServices } from "./lib/services.mts";
+import { serviceNames, startServices, stopServicesSync, type RunServices } from "./lib/services.mts";
 import { startDeviceBridge, type DeviceBridge } from "./lib/device-bridge.mts";
 import { makeWalkthroughVideo } from "./lib/voiceover.mts";
+import { CloneError, createBranchDoor, createRunClone, dropLinkedPaths, fetchAgentBranch, fetchAgentBranchSync, removeRunClone, retireRunClone, sealRunClone } from "./lib/run-clone.mjs";
+import { safeGit } from "./lib/safe-git.mjs";
+import { readFromAgentDir } from "./lib/safe-write.mts";
+import { buildEgressEnv, egressEnabled, startBuildEgress, startEgress, stopBuildEgressSync, stopEgressSync, withoutCredentials, type RunEgress } from "./lib/egress.mts";
+import { sandboxFilters, sandboxHardening } from "./lib/hardening.mts";
+import { createRunLimits, folderBytes, freeBytesAt, freeSpaceProblem, gigabytes, sandboxLayerBytes, startDiskWatch } from "./lib/limits.mts";
+import { sweepLeftovers } from "./server/launcher.mjs";
 
 const exec = promisify(execFile);
 
@@ -51,13 +60,20 @@ const issue = await readFile(issueFile, "utf8").catch(() => {
   process.exit(1);
 });
 
-const leaked = extraSandboxKeys(
-  await readFile(path.join(repoRoot, ".sandcastle", ".env"), "utf8").catch(() => ""),
-  sandboxEnv(),
-);
-if (leaked.length) {
-  console.error(`${repoRoot}/.sandcastle/.env would put these into the sandbox: ${leaked.join(", ")}. Move them to sandbox.env if the agents may see them, or remove them.`);
-  process.exit(1);
+// With the gateway on, the real Claude credential stays in the gateway: no
+// sandbox variable and no command line on this computer ever holds it.
+const gated = egressEnabled();
+const agentEnv: Record<string, string> = gated ? withoutCredentials(sandboxEnv()) : sandboxEnv();
+
+// Sandcastle loads <its working folder>/.sandcastle/.env into every sandbox
+// and fills empty values from this process, which holds the host's secrets.
+// Its working folder is the run's clone, where this computer never writes
+// such a file. So one that is there was planted, and the run stops.
+async function refuseRepoEnv(cloneDir: string) {
+  const file = path.join(cloneDir, ".sandcastle", ".env");
+  if (await lstat(file).catch(() => null)) {
+    throw new Error(`${file} exists, and it would put variables of this computer into the sandbox. Nothing on this computer writes that file, so the run was stopped. Variables for agents belong in sandbox.env.`);
+  }
 }
 
 // Project text from the config folder, inlined into the prompts.
@@ -112,46 +128,27 @@ for (const [hostPath, sandboxPath] of harnessMounts) {
   if (await stat(hostPath).catch(() => null)) mounts.push({ hostPath, sandboxPath, readonly: true });
 }
 
+const SKILLS_MOUNT_POINT =
+  'if [ -L .claude ] || [ -L .claude/skills ]; then echo "The branch has .claude or .claude/skills as a symlink. The run was stopped: replace the link with a real folder." >&2; exit 1; fi; mkdir -p .claude/skills';
+
 const REPORT_DIR = ".agent-report";
 const REPORT_FILE = /^[\w.-]+\.(html|png|jpe?g|webp)$/i;
 // Phone screenshots are full size PNGs, up to about 1.5 MB each.
 const REPORT_MAX_BYTES = 40 * 1024 * 1024;
 
 // Copies the report the agent wrote in its worktree to where the dashboard
-// serves it. The folder is agent controlled, so only regular files are taken,
-// opened with O_NOFOLLOW: a symlink to a host file (say the Linear key) must
-// never end up served on the tailnet.
+// serves it. The sandbox is still up and can swap the folder or a file for a
+// link at any moment, so the read goes through lib/safe-write.mts: a file of
+// this computer (say a tracker key) must never end up served on the tailnet.
 async function collectReport(worktreePath: string): Promise<boolean> {
-  const src = path.join(worktreePath, REPORT_DIR);
-  const dir = await lstat(src).catch(() => null);
-  if (!dir?.isDirectory()) return false;
-  const files = (await readdir(src, { withFileTypes: true }))
-    .filter((e) => e.isFile() && REPORT_FILE.test(e.name))
-    .map((e) => e.name)
-    // index.html first, so the size cap can only ever drop images.
-    .sort((a, b) => Number(b === "index.html") - Number(a === "index.html"));
-  if (files[0] !== "index.html") return false;
+  // index.html first, so the size cap can only ever drop images.
+  const files = await readFromAgentDir(path.join(worktreePath, REPORT_DIR), { pattern: REPORT_FILE, maxBytes: REPORT_MAX_BYTES, first: "index.html" });
+  if (files?.[0]?.name !== "index.html") return false;
 
   const dest = path.join(dataDir, "reports", issueId!);
   await rm(dest, { recursive: true, force: true });
   await mkdir(dest, { recursive: true });
-  let total = 0;
-  for (const name of files) {
-    let handle;
-    try {
-      handle = await open(path.join(src, name), constants.O_RDONLY | constants.O_NOFOLLOW);
-    } catch {
-      continue;
-    }
-    try {
-      const info = await handle.stat();
-      if (!info.isFile() || total + info.size > REPORT_MAX_BYTES) continue;
-      total += info.size;
-      await writeFile(path.join(dest, name), await handle.readFile());
-    } finally {
-      await handle.close();
-    }
-  }
+  for (const file of files) await writeFile(path.join(dest, file.name), file.data);
   return true;
 }
 
@@ -189,11 +186,15 @@ if (continuing) {
     rounds: queued.rounds ?? [],
     files: queued.files ?? [],
     ship: queued.ship ?? null,
+    plan: queued.plan ?? null,
+    skip: queued.skip ?? [],
+    open: queued.open,
+    artifactUrl: queued.artifactUrl ?? null,
   };
 }
-// The earlier attempts left working code only if one of them finished with
-// commits; a blocked or stopped first attempt built nothing to change.
-const builtBefore = !!carry && carry.commits.length > 0 && carry.history.some((h) => h.status === "done");
+const builtBefore = !!carry && wasBuilt(carry);
+const skip = carry?.skip ?? [];
+const walks = Boolean(stepOf("walkthrough")) && !skip.includes("walkthrough");
 const feedbackBlock = carry
   ? carry.feedback
       .map((f, i) => {
@@ -228,16 +229,41 @@ await state.start("setup");
 void events.add({ type: "phase", phase: "setup", round: 1, status: "running" });
 
 let sandbox: Awaited<ReturnType<typeof sandcastle.createSandbox>> | undefined;
+// Set once the run's clone exists; from then on its branch can be fetched out.
+let clone: Awaited<ReturnType<typeof createRunClone>> | undefined;
+const linkedPaths: string[] = config.sandbox.linkedPaths ?? [];
+// Only the attempt that creates the branch may replace it. A later attempt
+// must add to the commits the owner has already seen, maybe in an open PR.
+const door = createBranchDoor(
+  () => fetchAgentBranch({ repoRoot, dataDir, issueId: issueId!, branch, force: !continuing }),
+  // On disk, so a cleanup after a kill or a reboot does not fetch either.
+  () => sealRunClone({ dataDir, issueId: issueId! }),
+);
+const bringOut = door.bringOut;
 let services: RunServices | undefined;
+let egress: RunEgress | undefined;
+let buildEgress: RunEgress | undefined;
 let bridge: DeviceBridge | undefined;
+let diskWatch: { stop: () => void } | undefined;
+// What the sandbox container itself holds; a step must not repeat a name.
+let boxEnv: Record<string, string> = {};
 let videoFile: string | null = null;
 let webVideoFile: string | null = null;
 const deviceGuide = await readFile(path.join(toolDir, "guides", "phone.md"), "utf8");
 // App walkthroughs drive the agent phone through the device bridge.
-const usesPhone = Boolean(config.phone) && Boolean(stepOf("walkthrough")) && (scope === "app" || scope === "full stack");
+const usesPhone = Boolean(config.phone) && walks && (scope === "app" || scope === "full stack");
 // Web walkthroughs drive a real Chrome on this PC through the same bridge.
-const usesWeb = Boolean(config.web) && Boolean(stepOf("walkthrough")) && (scope === "web" || scope === "full stack");
+const usesWeb = Boolean(config.web) && walks && (scope === "web" || scope === "full stack");
 const webGuide = await readFile(path.join(toolDir, "guides", "web.md"), "utf8");
+
+// Time and disk limits (see lib/limits.mts). Passing one fails the run with
+// that reason through the normal path below. A run that is still here five
+// minutes later is ended like a stop from the dashboard.
+const limits = createRunLimits({
+  runMs: config.sandbox.runMinutes * 60_000,
+  stepMs: config.sandbox.stepMinutes * 60_000,
+  onHardStop: () => process.kill(process.pid, "SIGTERM"),
+});
 
 // Stop from the dashboard is a SIGTERM; Ctrl+C, a closed terminal or a reboot
 // skip finally blocks. Without this a dead run would show as running forever.
@@ -248,12 +274,36 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   process.once(signal, () => {
     stopping = true;
     const stopped = signal === "SIGTERM";
-    try {
-      state.endSync(stopped ? "stopped" : "failed", stopped ? "Stopped from the dashboard" : `Interrupted (${signal})`);
-    } catch {
-      // The status write must not block the cleanup below.
+    // Each step alone: one that fails must not keep the others from running.
+    const step = (what: string, fn: () => void) => {
+      try {
+        fn();
+      } catch (err) {
+        console.error(`${what} failed while stopping: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+      }
+    };
+    const over = limits.tripped();
+    step("Writing the run's status", () =>
+      state.endSync(over || !stopped ? "failed" : "stopped", over?.message ?? (stopped ? "Stopped from the dashboard" : `Interrupted (${signal})`)),
+    );
+    // The commits so far exist only in the clone. It stays on disk either
+    // way, and the next attempt or the cleanup sweep fetches again. Not after
+    // the last fetch: the branch then stays what the run checked.
+    if (clone && sandbox && !door.closed) {
+      try {
+        fetchAgentBranchSync({ repoRoot, dataDir, issueId: issueId!, branch, force: !continuing });
+      } catch (err) {
+        console.error(`Commits not fetched out of ${clone.dir} yet: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
-    stopServicesSync(issueId!);
+    // The phone, its port forward and a running build belong to this run only.
+    if (bridge) step("Closing the device bridge", () => bridge!.closeSync());
+    step("Removing the run's services", () => stopServicesSync(issueId!, gated));
+    if (gated) {
+      // Both work by name, so they also catch a gateway whose start was interrupted half way.
+      if (usesPhone) step("Removing the build's gateway", () => stopBuildEgressSync(issueId!));
+      step("Removing the run's gateway", () => stopEgressSync(issueId!));
+    }
     // process.once already removed this listener. If Sandcastle registered
     // its own (it does once a container exists, even mid setup), it tears the
     // container and worktree down and exits; otherwise exit here.
@@ -281,10 +331,17 @@ async function agentRun(step: Step, args: Record<string, string>) {
   const fresh = await notes.takeNew();
   allNotes.push(...fresh);
   for (const text of fresh) void events.add({ type: "note", text, delivered: true });
+  limits.check();
+  await refuseRepoEnv(clone!.dir);
+  // Sandcastle refuses a name that is in both. The container's own value
+  // wins: with the gateway on, that is where the Claude variables live.
+  const stepEnv = Object.fromEntries(Object.entries(agentEnv).filter(([key]) => !(key in boxEnv)));
+  const clock = limits.step(step.label);
   const result = await sandbox!.run({
     name: step.agent,
     maxIterations: 1,
-    agent: sandcastle.claudeCode(step.model, { env: sandboxEnv() }),
+    signal: clock.signal,
+    agent: sandcastle.claudeCode(step.model, { env: stepEnv }),
     promptFile: prompt(step.kind),
     promptArgs: {
       ISSUE_ID: issueId!,
@@ -324,7 +381,11 @@ async function agentRun(step: Step, args: Record<string, string>) {
       path: path.join(dataDir, "logs", `agent-${issueId!.toLowerCase()}-${step.agent}.log`),
       onAgentStreamEvent: events.streamHandler(phase, round),
     },
-  });
+  }).catch((err: unknown) => {
+    // An aborted step fails with whatever Sandcastle makes of it. The limit
+    // that aborted it is the reason the owner needs.
+    throw limits.tripped() ?? err;
+  }).finally(clock.end);
   await state.addTokens(phase, await events.usage(phase, round, result.iterations));
   return result;
 }
@@ -335,11 +396,7 @@ async function finishPhase(phase: PhaseKey, status: "done" | "failed" | "skipped
 }
 
 async function removeStaleWorktree(b: string) {
-  const { execFile } = await import("node:child_process");
-  const run = (args: string[]) =>
-    new Promise<string>((resolve) =>
-      execFile("git", ["-C", repoRoot, ...args], (err, stdout) => resolve(err ? "" : stdout)),
-    );
+  const run = (args: string[]) => safeGit(repoRoot, args).catch(() => "");
   let current: string | null = null;
   for (const line of (await run(["worktree", "list", "--porcelain"])).split("\n")) {
     if (line.startsWith("worktree ")) current = line.slice(9);
@@ -347,10 +404,7 @@ async function removeStaleWorktree(b: string) {
     if (line === `branch refs/heads/${b}` && current?.startsWith(path.join(repoRoot, ".sandcastle", "worktrees") + path.sep)) {
       // Linked folders point into the main checkout; drop the links first so
       // removing the worktree can never reach through them.
-      for (const link of config.sandbox.linkedPaths ?? []) {
-        const at = path.join(current, link);
-        if ((await lstat(at).catch(() => null))?.isSymbolicLink()) await rm(at);
-      }
+      await dropLinkedPaths(current, linkedPaths);
       await run(["worktree", "remove", "--force", current]);
     }
   }
@@ -392,31 +446,118 @@ async function publishVideos() {
 
 const allShas: string[] = (carry?.commits ?? []).map((c) => c.sha);
 const addCommits = async (r: { commits: { sha: string }[] }) => {
+  // The run record reads commits from the owner's repo, so they go there first.
+  await bringOut();
   allShas.push(...r.commits.map((c) => c.sha));
   await state.refreshGit(allShas);
 };
 
 try {
-  // A stopped attempt keeps its worktree, and git refuses a second checkout
-  // of the same branch. Its uncommitted leftovers are not worth keeping.
+  // What dead runs left behind goes first: their clones, containers, networks
+  // and volumes. This run is alive, so nothing of its own is touched.
+  for (const line of await sweepLeftovers({ repoRoot, runsDir: path.join(dataDir, "runs") })) console.log(`cleanup: ${line}`);
+  // A run that fills the disk takes the desktop and every other run with it.
+  const floorBytes = gigabytes(config.sandbox.minFreeGb);
+  const dockerRoot = await exec("docker", ["info", "--format", "{{.DockerRootDir}}"], { timeout: 30_000 }).then((r) => r.stdout.trim(), () => "");
+  for (const [dir, where] of [[dataDir, "the data folder"], [dockerRoot, "Docker's data"]] as const) {
+    const short = dir ? freeSpaceProblem({ freeBytes: await freeBytesAt(dir), floorBytes, where }) : null;
+    if (short) throw new Error(short);
+  }
+  // Worktrees from before runs had clones sit in the owner's repo and would
+  // block fetching into the branch.
   if (continuing) await removeStaleWorktree(branch);
-  services = await startServices(issueId);
+  // A stopped attempt keeps its clone. Its commits are saved; its uncommitted
+  // leftovers are not worth keeping.
+  const left = await retireRunClone({ repoRoot, dataDir, issueId, branch, linkedPaths });
+  if (left.action === "kept") {
+    throw new Error(`The working copy of the last attempt could not be cleared: ${left.reason} Fix that, or delete ${path.join(dataDir, "clones", issueId)} to drop its unsaved commits.`);
+  }
+  clone = await createRunClone({
+    repoRoot,
+    dataDir,
+    issueId,
+    branch,
+    baseBranch: config.baseBranch,
+    depth: config.sandbox.cloneDepth,
+    reuseBranch: continuing,
+  });
+  await state.set("baseSha", clone.baseSha);
+  console.log(`Clone for this run: ${clone.dir} (base ${clone.baseSha.slice(0, 9)})`);
+  await refuseRepoEnv(clone.dir);
+  const watched = [clone.dir, path.join(dataDir, "build", issueId), path.join(dataDir, "video", issueId)];
+  diskWatch = startDiskWatch({
+    everyMs: config.sandbox.diskCheckSeconds * 1000,
+    limitBytes: gigabytes(config.sandbox.diskGb),
+    floorBytes,
+    measure: async () => ({
+      hostBytes: await folderBytes(watched),
+      layerBytes: await sandboxLayerBytes(sandboxFilters(issueId!)),
+      freeBytes: await freeBytesAt(dataDir),
+    }),
+    onOver: (err) => {
+      console.error(err.message);
+      limits.trip(err);
+    },
+    log: (line) => console.log(line),
+  });
+
+  const names = serviceNames(issueId);
+  // The gateway comes first: the services and the sandbox join its network,
+  // which has no other way out. Only a run with a phone or a browser keeps an
+  // address of this computer on it, for the device bridge.
+  egress = gated ? await startEgress(issueId, { noProxy: [names.mongo, names.redis], hostAccess: usesPhone || usesWeb }) : undefined;
+  services = await startServices(issueId, egress?.network);
+  const network = egress?.network ?? services.network;
+  // The phone build fetches from hosts no agent shell should reach, so it
+  // gets a gateway of its own. A network named in the config is the owner's
+  // choice and is used as it is.
+  const ownBuildNetwork = typeof config.phone?.buildNetwork === "string";
+  if (gated && usesPhone && !ownBuildNetwork) {
+    buildEgress = await startBuildEgress(issueId, config.phone.buildAllow ?? BUILD_ALLOW_DEFAULT);
+  }
   if (usesPhone || usesWeb) {
     bridge = await startDeviceBridge({
       phone: usesPhone,
       web: usesWeb,
       issueId,
+      // The build reads commits from the owner's repo only. The host fetches
+      // the agent branch into it first, which is the one checked door from a
+      // clone, and the build then takes exactly that commit.
       repoRoot,
       branch,
-      network: services.network,
+      commitToBuild: async () => {
+        try {
+          return await door.bringOutForAgent();
+        } catch (err) {
+          // Only these are for the agent to read, and they name no host folder.
+          if (err instanceof CloneError && (err.code === "non_fast_forward" || err.code === "door_closed")) throw err;
+          console.error(`build: ${err instanceof Error ? err.message : String(err)}`);
+          throw new Error("This PC could not take over the branch's commits, so nothing was built. The owner finds the reason in the run log.");
+        }
+      },
+      network,
+      buildNetwork: buildEgress?.network,
+      buildEnv: buildEgress ? buildEgressEnv(buildEgress.proxy) : undefined,
       reportDir: () => (sandbox ? path.join(sandbox.worktreePath, REPORT_DIR) : null),
       liveFile: path.join(dataDir, "live", `${issueId}.png`),
       videoDir: path.join(dataDir, "video", issueId),
       log: (line) => console.log(line),
     });
   }
+  boxEnv = {
+    ...services.env,
+    // After the services' own: nothing from the config may point the sandbox
+    // at another proxy or another API address.
+    ...egress?.env,
+    AGENT_BRIDGE_URL: bridge?.url ?? "",
+    AGENT_BRIDGE_TOKEN: bridge?.token ?? "",
+  };
+  const shadowed = Object.keys(agentEnv).filter((key) => key in boxEnv);
+  if (shadowed.length) console.warn(`sandbox.env sets ${shadowed.join(", ")}, which this run sets itself. The run's own values are used.`);
+  limits.check();
   sandbox = await sandcastle.createSandbox({
-    cwd: repoRoot,
+    // The only .git mounted into the sandbox is this clone's.
+    cwd: clone.dir,
     branch,
     baseBranch,
     // Caps keep one runaway agent from starving the desktop. The run's own network holds its private services.
@@ -426,18 +567,17 @@ try {
       cpus: config.sandbox.cpus,
       pidsLimit: 4096,
       mounts,
-      network: services.network,
-      env: {
-        ...services.env,
-        AGENT_BRIDGE_URL: bridge?.url ?? "",
-        AGENT_BRIDGE_TOKEN: bridge?.token ?? "",
-      },
+      network,
+      env: boxEnv,
+      ...sandboxHardening(issueId),
     }),
     hooks: {
       host: {
         // Docker would create this mount point as root inside the worktree,
-        // and the worktree could then not be removed.
-        onWorktreeReady: [{ command: "mkdir -p .claude/skills" }],
+        // and the worktree could then not be removed. A continued branch can
+        // hold `.claude` as a committed link, and mkdir would follow it to
+        // any folder of this computer: such a branch does not get a sandbox.
+        onWorktreeReady: [{ command: SKILLS_MOUNT_POINT }],
       },
       sandbox: {
         // Fresh install in the container: the host's own dependency folders
@@ -451,6 +591,9 @@ try {
       },
     },
   });
+  // The branch exists in the owner's repo from the start, as later steps and
+  // a continued attempt expect, even if no commit follows.
+  await bringOut();
   await finishPhase("setup", "done");
 
   try {
@@ -459,7 +602,10 @@ try {
       fixRounds: workflow.fixRounds,
       continuing,
       builtBefore,
+      skip,
+      open: state.run.open,
       act: {
+        setOpen: (open: { unreviewed: boolean; attention: string[] }) => state.set("open", open),
         setRound: (n: number) => state.set("round", n),
         setPlan: (text: string | null) => state.set("plan", text),
         addFinding: (step: Step, text: string) => void findings.set(step.key, { label: step.label, text }),
@@ -484,6 +630,9 @@ try {
       },
     });
 
+    // A limit passed while this computer worked between steps (the video, the
+    // fetch) aborted nothing, and must still end the run.
+    limits.check();
     if (blocked) {
       for (const p of state.run.phases) if (p.status === "pending") await finishPhase(p.key, "skipped");
       await state.end("blocked", blocked);
@@ -491,19 +640,29 @@ try {
     } else {
       await state.set("outcome", ready ? "ready" : "needs_human");
 
+      // The steps that change code are over, so this is the last fetch. The
+      // sandbox stays up for the report, but from here on the branch in the
+      // owner's repo stays where it is: the report and the PR below are about
+      // this commit, and whatever is committed in the sandbox later is not
+      // taken over, by this run or by a cleanup.
+      door.endAgentAccess();
+      const tried = await door.last();
+      await state.set("headSha", tried);
       // A report problem must not fail a run whose code is already reviewed.
-      const report = stepOf("report");
-      const head = async () => (await exec("git", ["-C", repoRoot, "rev-parse", `refs/heads/${branch}`])).stdout.trim();
-      const tried = await head();
+      const report = skip.includes("report") ? undefined : stepOf("report");
       if (!report) await publishVideos().catch((err) => console.log(`video not published: ${err}`));
       else try {
+        // A step left out at first still runs when the walkthrough finds problems.
+        const leftOut = state.run.phases.filter((p) => p.status === "skipped").map((p) => p.label);
         const written = await agentRun(report, {
           REPORT_DIR,
           IMPLEMENTER: findModel(stepOf("implement")?.model)?.label ?? "unknown",
           REVIEWER: findModel(stepOf("review")?.model)?.label ?? "nobody (this workflow has no review step)",
+          SKIPPED: leftOut.length ? `This attempt did not run: ${leftOut.join(", ")}. Say so in the verdict. Results from earlier attempts are from before this one's changes.` : "This attempt ran every step.",
           WALKTHROUGH: stepOf("walkthrough") ? JSON.stringify(state.run.rounds, null, 2) : "This workflow has no walkthrough step: nothing was tried on the running app. Say so in the verdict.",
         });
-        await addCommits(written);
+        // The reporter must not commit, and a commit of its is not taken over.
+        if (written.commits.length) console.log(`The report step made ${written.commits.length} commit(s). They stay in the sandbox and are not part of the branch.`);
         if (await collectReport(sandbox.worktreePath)) {
           await publishVideos();
           await state.set("artifactUrl", `/reports/${issueId}/`);
@@ -513,12 +672,12 @@ try {
         }
       } catch (err) {
         await finishPhase("report", "failed", err instanceof Error ? err.message : String(err));
+        // A passed limit ends the run. Any other report problem does not.
+        limits.check();
       }
 
-      // The reporter must not commit. If it did, that code was never tried.
-      const untouched = (await head()) === tried;
-      if (!untouched) await state.set("outcome", "needs_human");
 
+      limits.check();
       await state.end("done");
       // Auto PR is read at the end, so flipping it mid run still counts. A run
       // that still needs a human never opens its PR by itself.
@@ -528,11 +687,11 @@ try {
       const auto = ship || (await readSettings(dataDir)).autoPr;
       // The PR is already open and seen by the owner; review fixes ship when
       // nothing failed, even with steps left for a human (no web walk yet).
-      const goAhead = ship ? shippable && untouched : state.run.outcome === "ready";
+      const goAhead = ship ? shippable : state.run.outcome === "ready";
       if (auto && goAhead) {
         await state.start("pr");
         try {
-          const prUrl = await pushAndOpenPr({ repoRoot, run: state.run });
+          const { url: prUrl, sha } = await pushAndOpenPr({ repoRoot, run: state.run });
           await state.set("prUrl", prUrl);
           await finishPhase("pr", "done", ship ? "Fixes pushed, merge waits on the review bot and CI" : "Opened automatically");
           if (ship) {
@@ -542,7 +701,7 @@ try {
             if (prUrl !== state.run.ship!.prUrl) {
               await state.set("merge", { status: "stopped", reason: `Fixes went to a new PR: ${prUrl}`, at });
             } else {
-              const sha = (await exec("git", ["-C", repoRoot, "rev-parse", `refs/heads/${branch}`])).stdout.trim();
+              // The commit that was checked and pushed, not whatever the branch names now.
               await state.set("merge", { status: "waiting", reason: null, at, sha });
             }
           }
@@ -555,7 +714,7 @@ try {
         await state.finish(
           "pr",
           "pending",
-          auto ? (stepOf("walkthrough") ? "Not opened automatically: it needs your look first" : "Not opened automatically: this workflow has no walkthrough, so it needs your look") : "Waiting for you to push and open the PR",
+          auto ? (walks ? "Not opened automatically: it needs your look first" : "Not opened automatically: there was no walkthrough, so it needs your look") : "Waiting for you to push and open the PR",
         );
       }
       console.log(`\nDone (${state.run.outcome}). Inspect with: git log --oneline ${baseBranch}..${branch}`);
@@ -570,6 +729,26 @@ try {
   await state.end("failed", err instanceof Error ? err.message : String(err)).catch(() => {});
   throw err;
 } finally {
-  await bridge?.close().catch(() => {});
-  await services?.stop().catch(() => {});
+  diskWatch?.stop();
+  const tidy = (what: string) => (err: unknown) => console.error(`${what} failed, the next cleanup removes what is left: ${err instanceof Error ? err.message : String(err)}`);
+  await bridge?.close().catch(tidy("Closing the device bridge"));
+  await services?.stop().catch(tidy("Removing the run's services"));
+  // Last: the sandbox and the services sat on the gateway's network.
+  await buildEgress?.cleanup().catch(tidy("Removing the build's gateway"));
+  await egress?.cleanup().catch(tidy("Removing the run's gateway"));
+  // Last look into the clone, then it goes. If its commits cannot be saved it
+  // stays for the next attempt or the cleanup sweep, and the owner is told.
+  // After the run's last fetch there is no other look: what the clone got
+  // since then was never checked by any step.
+  if (clone) {
+    try {
+      if (!door.closed) await bringOut();
+      await removeRunClone({ dataDir, issueId, linkedPaths });
+    } catch (err) {
+      console.error(`The run's clone was kept at ${clone.dir}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  // The skills staged for this run are copies; the next run stages its own.
+  await rm(path.join(dataDir, "cache", `skills-${issueId}`), { recursive: true, force: true }).catch(tidy("Removing the staged skills"));
+  limits.finish();
 }

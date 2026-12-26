@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { namedSteps, orderProblem, roundsOf } from "../public/workflow-rules.js";
 import { runFlow } from "../src/flow.mjs";
+import { initialPhases, openOf, stepsToSkip, wasBuilt } from "../src/pipeline.mjs";
 import { FULL_FEATURE, WorkflowStore } from "../src/workflows.mjs";
 
 const M = "claude-opus-5-6";
@@ -16,12 +17,13 @@ const walk = (result, extra = {}) => `<walkthrough>${JSON.stringify({ checks: [{
 async function flow(list, answers = {}, opts = {}) {
   const log = [];
   const end = {};
+  const saved = [];
   const tasks = [];
   const turn = {};
   const out = await runFlow({
     steps: namedSteps(kinds(...list)), fixRounds: 2, ...opts,
     act: {
-      setRound() {}, setPlan() {}, addRound() {}, addFinding() {},
+      setRound() {}, setPlan() {}, addRound() {}, addFinding() {}, setOpen: (o) => void saved.push(o),
       finish: (s, status) => void (end[s.key] = status),
       run: async (s, args) => {
         log.push(s.key);
@@ -33,7 +35,7 @@ async function flow(list, answers = {}, opts = {}) {
       },
     },
   });
-  return { ...out, log: log.join(" "), end, tasks };
+  return { ...out, log: log.join(" "), end, tasks, open: saved.at(-1), saved };
 }
 
 test("the full feature runs in order and is ready when the walkthrough passes", async () => {
@@ -126,4 +128,62 @@ test("workflows are saved, renamed, made default and deleted; bad ones are refus
   await writeFile(path.join(dir, "workflows.json"), "{broken");
   await assert.rejects(store.save({ ...good, name: "New" }), /damaged/);
   assert.equal(await readFile(path.join(dir, "workflows.json"), "utf8"), "{broken");
+});
+
+const FULL = ["plan", "implement", "review", "walkthrough", "report"];
+const again = { continuing: true, builtBefore: true };
+
+test("only trying it again starts at the walkthrough, and what it finds is still fixed and reviewed", async () => {
+  const skip = ["plan", "implement", "review"];
+  const good = await flow(FULL, {}, { ...again, skip });
+  assert.deepEqual([good.log, good.ready], ["walkthrough", true]);
+  const bad = await flow(FULL, { walkthrough: [[walk("fail"), 0], [walk("pass"), 0]] }, { ...again, skip });
+  assert.deepEqual([bad.log, bad.ready], ["walkthrough implement review walkthrough", true]);
+});
+
+test("new code without the review or the walkthrough never opens a pull request by itself", async () => {
+  const noReview = await flow(FULL, {}, { ...again, skip: ["plan", "review"] });
+  assert.deepEqual([noReview.log, noReview.ready, noReview.shippable], ["implement walkthrough", false, false]);
+  const noWalk = await flow([...FULL.slice(0, 4), "custom"], {}, { ...again, skip: ["plan", "walkthrough"] });
+  assert.deepEqual([noWalk.log, noWalk.ready, noWalk.shippable], ["implement review custom", false, false]);
+  // Nothing changed, so there is nothing to review.
+  const noCode = await flow(FULL, { implement: [["nothing to do", 0]] }, { ...again, skip: ["plan", "review"] });
+  assert.equal(noCode.ready, true);
+});
+
+test("the steps of a new attempt are checked against its workflow and what is built", () => {
+  const w = { fixRounds: 2, steps: kinds("plan", "implement", "review", "custom", "walkthrough", "report") };
+  const built = { built: true, plan: "p" };
+  assert.deepEqual(stepsToSkip(w, ["walkthrough", " Report ", "Setup"], built), ["plan", "implement", "review", "custom"]);
+  assert.deepEqual(stepsToSkip(w, ["docs", "implement"], built), ["plan", "review", "walkthrough", "report"]);
+  assert.throws(() => stepsToSkip(w, ["Deploy"], built), /no step "Deploy".*Plan, Implement/);
+  assert.throws(() => stepsToSkip(w, ["Setup"], built), /at least one/);
+  assert.throws(() => stepsToSkip(w, ["Walkthrough"], { built: false, plan: "p" }), /Implement has to run/);
+  // Asked for from the report page, without the lead.
+  assert.deepEqual([stepsToSkip(w, null, built), stepsToSkip(w, null, { built: true, plan: null }), stepsToSkip(w, null, { built: false, plan: "p" })], [["plan"], [], []]);
+  assert.deepEqual([wasBuilt({ commits: [1], history: [{ status: "done" }] }), wasBuilt({ commits: [1], history: [{ status: "stopped" }] }), wasBuilt({ commits: [], history: [{ status: "done" }] })], [true, false, false]);
+  assert.equal(roundsOf(w, ["walkthrough"]), 1);
+  assert.deepEqual(initialPhases(w, ["plan"]).map((p) => p.status).slice(0, 3), ["pending", "skipped", "pending"]);
+});
+
+test("what an attempt leaves open stays open until the step that settles it runs", async () => {
+  const second = await flow(FULL, {}, { ...again, skip: ["plan", "review"] });
+  assert.equal(second.open.unreviewed, true);
+  const third = await flow(FULL, {}, { ...again, skip: ["plan", "implement", "review"], open: second.open });
+  assert.deepEqual([third.log, third.ready], ["walkthrough", false]);
+  const fourth = await flow(FULL, {}, { ...again, skip: ["plan", "implement"], open: second.open });
+  assert.deepEqual([fourth.ready, fourth.open.unreviewed], [true, false]);
+  // Saved before Implement runs, so a stop halfway is not forgotten.
+  assert.equal((await flow(FULL)).saved[0].unreviewed, true);
+
+  const list = ["implement", "custom", "walkthrough"];
+  const asked = await flow(list, { custom: [["<attention>Is this safe?</attention>", 0]] });
+  const skipped = await flow(list, {}, { ...again, skip: ["implement", "custom"], open: asked.open });
+  assert.deepEqual([asked.open.attention, skipped.ready], [["custom"], false]);
+  assert.equal((await flow(list, {}, { ...again, skip: ["implement"], open: asked.open })).ready, true);
+});
+
+test("a run saved by an older version gets a careful guess", () => {
+  assert.deepEqual(openOf({ status: "stopped", commits: [1], phases: [{ key: "custom-2", status: "failed" }] }), { unreviewed: true, attention: ["custom-2"] });
+  assert.deepEqual(openOf({ status: "done", commits: [1], phases: [] }), { unreviewed: false, attention: [] });
 });

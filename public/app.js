@@ -10,6 +10,7 @@ import { library, setupWorkflows } from "/workflows.js";
 import { setupSettings } from "/settings.js";
 import { setupAlerts } from "/alerts.js";
 import { setupAutoHideHeader } from "/chrome.js";
+import { setupPairing } from "/pairing.js";
 import {
   ICONS,
   count,
@@ -275,6 +276,8 @@ function normalizeRun(raw) {
     prUrl: safeUrl(raw.prUrl),
     // Absent on older runs and on runs whose report phase did not publish.
     artifactUrl: safeUrl(raw.artifactUrl),
+    // The same page at an address the sandboxed Report frame can load.
+    reportFrameUrl: safeUrl(raw.reportFrameUrl),
     videoUrl: safeUrl(raw.videoUrl),
     webVideoUrl: safeUrl(raw.webVideoUrl),
     error: text(raw.error),
@@ -283,6 +286,7 @@ function normalizeRun(raw) {
     outcome: raw.outcome === "ready" || raw.outcome === "needs_human" ? raw.outcome : null,
     round: count(raw.round) || null,
     maxRounds: count(raw.maxRounds) || null,
+    skip: Array.isArray(raw.skip) ? raw.skip : [],
     plan: text(raw.plan),
     rounds: Array.isArray(raw.rounds) ? raw.rounds.map(normalizeRound).filter(Boolean) : [],
     // Change requests: 1 is the first attempt, each request adds one.
@@ -418,16 +422,6 @@ function runTokens(run) {
 // Fix rounds happened when the walkthrough sent the work back at least once.
 function hadFixRounds(run) {
   return (run.round ?? 1) > 1 || run.rounds.some((r) => r.pass === false && r.round < (run.round ?? 1));
-}
-
-function agentSessions(runs) {
-  const sessions = [];
-  for (const run of runs) {
-    for (const phase of run.phases) {
-      if (phase.agent && phase.startedAt) sessions.push({ run, phase });
-    }
-  }
-  return sessions.sort((a, b) => b.phase.startedAt.localeCompare(a.phase.startedAt));
 }
 
 // ---------- rendering helpers ----------
@@ -846,7 +840,7 @@ function stepSummary(run, phase) {
   return (
     phase.summary ??
     (phase.status === "skipped"
-      ? "Skipped"
+      ? run.skip.includes(phase.key) ? "Not needed this time" : "Skipped"
       : phase.status === "running"
         ? "In progress"
         : phase.status === "done"
@@ -865,7 +859,8 @@ function repeats(run, phase) {
 }
 
 function walkthroughVerdict(run, phase) {
-  const latest = [...run.rounds].sort((a, b) => b.round - a.round)[0];
+  // An earlier attempt's result says nothing about this one.
+  const latest = run.rounds.filter((r) => (r.iteration ?? 1) === (run.iteration ?? 1)).sort((a, b) => b.round - a.round)[0];
   if (!latest) return null;
   const tally = checkTally(latest.checks);
   if (phase.status === "running" && latest.round < phase.round) {
@@ -1286,42 +1281,58 @@ function renderPipeline() {
   syncLoop();
 }
 
+// One box per issue in progress, with its agents inside. Finished work is on
+// the Runs page.
 function renderAgentsView() {
-  const runs = state.runs;
-  const sessions = runs ? agentSessions(runs) : [];
-  dom.countAgents.textContent = runs ? String(sessions.length) : "";
-  renderInto(dom.agentsList, JSON.stringify([runs, state.failedOnce]), () => {
-    if (runs === null) return state.failedOnce ? listUnreachable() : skeletonRows(5, "skeleton-row");
-    if (sessions.length === 0) {
-      return emptyState({
-        iconName: "agents",
-        title: "No agent sessions yet",
-        body: "An implementer or reviewer appears here as soon as it starts.",
-        command: agentCommand(),
-      });
+  const active = state.runs?.filter((run) => run.status === "running" || run.status === "queued") ?? [];
+  const working = active.flatMap((run) => run.phases).filter((p) => p.agent && p.status === "running").length;
+  dom.countAgents.textContent = working ? String(working) : "";
+  renderInto(dom.agentsList, JSON.stringify([state.runs === null, active, state.failedOnce]), () => {
+    if (state.runs === null) return state.failedOnce ? listUnreachable() : skeletonRows(3, "skeleton-row");
+    if (!active.length) {
+      return emptyState({ iconName: "agents", title: "No agents at work", body: "An issue shows here while agents work on it. Finished ones are under Runs." });
     }
-    return h(
-      "ul",
-      { class: "rows" },
-      sessions.map(({ run, phase }) =>
-        listRow({
-          key: `agent:${run.id}:${phase.key}`,
-          iconName: phase.agent,
-          tone: phase.status,
-          heading: [h("span", { class: "row-title" }, titleCase(phase.agent)), modelBadge(phase.model)],
-          sub: firstLine(phase.summary) ?? `${phase.label} ${PHASE_STATUS_LABEL[phase.status].toLowerCase()}`,
-          meta: [idChip(run.id), h("span", { class: "row-meta-text" }, run.title)],
-          time:
-            phase.status === "running"
-              ? timeLabel("elapsed", phase.startedAt, "row-time")
-              : timeLabel("relative", phase.finishedAt ?? phase.startedAt, "row-time"),
-          status: phase.status,
-          statusLabel: PHASE_STATUS_LABEL[phase.status],
-          onSelect: () => openRun(run.id, phase.key),
-        }),
-      ),
-    );
+    return h("ul", { class: "crews" }, active.map(crewBox));
   });
+}
+
+function crewBox(run) {
+  const agents = run.phases.filter((p) => p.agent && p.status !== "skipped");
+  // In the order of the workflow, so the box reads from top to bottom.
+  const started = agents.filter((p) => p.startedAt);
+  const next = agents.filter((p) => p.status === "pending").map((p) => p.label);
+  return h(
+    "li",
+    { class: "crew" },
+    h(
+      "button",
+      { class: "crew-head", type: "button", dataset: { focusKey: `crew:${run.id}` }, onclick: () => openRun(run.id, null) },
+      idChip(run.id),
+      h("span", { class: "crew-title" }, run.title),
+      h("span", { class: "crew-open" }, "Open", icon("chevron")),
+      h("span", { class: "crew-state" }, statusDot(run.status), describeRun(run), ", ", timeLabel("elapsed", run.startedAt)),
+    ),
+    started.length
+      ? h(
+          "ul",
+          { class: "crew-agents" },
+          started.map((phase) =>
+            listRow({
+              key: `agent:${run.id}:${phase.key}`,
+              iconName: phase.agent,
+              tone: phase.status,
+              heading: [h("span", { class: "row-title" }, titleCase(phase.agent)), modelBadge(phase.model)],
+              sub: phase.status === "running" ? "Working now" : (firstLine(phase.summary) ?? PHASE_STATUS_LABEL[phase.status]),
+              time: phase.status === "running" ? timeLabel("elapsed", phase.startedAt, "row-time") : timeLabel("relative", phase.finishedAt ?? phase.startedAt, "row-time"),
+              status: phase.status,
+              statusLabel: PHASE_STATUS_LABEL[phase.status],
+              onSelect: () => openRun(run.id, phase.key),
+            }),
+          ),
+        )
+      : null,
+    next.length ? h("p", { class: "crew-next" }, "Up next: ", next.join(", ")) : null,
+  );
 }
 
 function renderRunsView() {
@@ -1427,6 +1438,15 @@ function render() {
   renderLogAgents();
   chat.onRuns();
   body.render(selectedRun(), { canStartRuns: state.canStartRuns });
+  syncLead();
+}
+
+// The lead's thread sits in the Lead tab while that is on screen.
+function syncLead() {
+  if (state.view === "chat") return;
+  const panel = state.view === "orchestration" ? body.leadPanel() : null;
+  if (panel) chat.showBeside(selectedRun().id, panel);
+  else chat.hide();
 }
 
 // ---------- output terminal ----------
@@ -1692,6 +1712,7 @@ async function pollRuns() {
   if (!capabilitiesLoaded) loadCapabilities();
   try {
     const res = await request("/api/runs");
+    if (await pairing.seen(res)) throw new Error("not paired");
     if (!res.ok) throw new Error(`runs ${res.status}`);
     const body = await res.json();
     if (!Array.isArray(body)) throw new Error("runs: not a list");
@@ -1788,8 +1809,12 @@ function applyRuns(runs) {
     }
   }
 
-  if (!runs.some((run) => run.id === state.selectedRunId)) state.userPickedRun = false;
-  if (!state.userPickedRun) {
+  const listed = runs.some((run) => run.id === state.selectedRunId);
+  if (!listed) state.userPickedRun = false;
+  // Another run must never take the place of a conversation on screen: the
+  // next words would go to the wrong lead.
+  const talking = listed && state.view === "orchestration" && body.leadPanel() !== null;
+  if (!state.userPickedRun && !talking) {
     const next = defaultRun(runs)?.id ?? null;
     if (next !== state.selectedRunId) {
       state.selectedRunId = next;
@@ -1879,7 +1904,6 @@ function applyHash() {
   state.view = VIEWS.includes(view) ? view : "chat";
   render();
   if (state.view === "chat") chat.show(target);
-  else chat.hide();
   if (state.view === "workflows") workflows.show(target);
   else workflows.hide();
   syncLog();
@@ -1901,7 +1925,9 @@ const body = setupRunBody({
   onAsked,
   onTabShown: (key) => {
     if (key === "logs") pinLog();
+    syncLead();
   },
+  leadBadge: (id) => chat.leadBadge(id),
   announce: (message) => {
     dom.announcer.textContent = message;
   },
@@ -1916,6 +1942,8 @@ const chat = setupChat({
 });
 
 const runners = setupRunners({ emptyState, skeletonRows, unreachable: listUnreachable });
+
+const pairing = setupPairing({ emptyState });
 
 const workflows = setupWorkflows({
   announce: (message) => {

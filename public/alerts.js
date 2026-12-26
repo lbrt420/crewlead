@@ -145,7 +145,9 @@ export function setupAlerts({ announce }) {
         throw new Error("Alerts were not allowed. Tap Turn on alerts and choose Allow.");
       }
       const reg = await ready;
-      const { publicKey } = await (await fetch("/api/push/key", { signal: AbortSignal.timeout(TIMEOUT_MS) })).json();
+      const keyRes = await fetch("/api/push/key", { signal: AbortSignal.timeout(TIMEOUT_MS) });
+      const { publicKey, message } = (await keyRes.json().catch(() => null)) ?? {};
+      if (!keyRes.ok || !publicKey) throw new Error(message || "The server has no alert key yet. Restart it and try again.");
       const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(publicKey) }));
       await postJson("/api/push/subscribe", { endpoint: sub.endpoint });
       subscription = sub;

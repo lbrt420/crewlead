@@ -93,8 +93,10 @@ export class ChatStore {
 
   add(id, message) {
     const line = { at: now(), ...message };
-    return this.update(id, async () => {
+    return this.update(id, async (chat) => {
       await appendFile(this.file(id, "jsonl"), `${JSON.stringify(line)}\n`, { mode: 0o600 });
+      // Lets a page that shows no messages tell there is something new to read.
+      if (message.role === "lead") chat.leadAt = line.at;
       return line;
     });
   }

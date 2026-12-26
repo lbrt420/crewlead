@@ -7,12 +7,15 @@ import { execFile } from "node:child_process";
 import { readdir, readFile, rename, stat, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { LOCAL_PREFIX, baseRef, branchFor, config, configDir, dataDir, toolDir } from "../config.mjs";
+import { LOCAL_PREFIX, baseRef, branchFor, config, configDir, dataDir, issueIdRe, toolDir } from "../config.mjs";
 import { MODELS } from "../models.mjs";
 import { roundsOf } from "../../public/workflow-rules.js";
-import { initialPhases, scopeOf } from "../pipeline.mjs";
+import { initialPhases, openOf, scopeOf, stepsToSkip, wasBuilt } from "../pipeline.mjs";
 import { FULL_FEATURE, WorkflowStore } from "../workflows.mjs";
 import { readSettings } from "../settings.mjs";
+import { retireRunClone, sweepClones } from "../lib/run-clone.mjs";
+import { removeBuildCache } from "../lib/app-build.mts";
+import { reportLines, sweepAged, sweepDocker } from "../lib/cleanup.mts";
 
 const exec = promisify(execFile);
 
@@ -195,6 +198,84 @@ async function branchExists(repoRoot, branch) {
   }
 }
 
+// "done" is written before the run's process has closed its sandbox, fetched
+// its branch out of the clone and pushed any auto PR.
+async function stillFinishing(run) {
+  if (typeof run?.pid !== "number" || !pidAlive(run.pid)) return false;
+  const cmdline = await readFile(`/proc/${run.pid}/cmdline`, "utf8").catch(() => "");
+  const args = cmdline.split("\0");
+  return args.some((a) => a.endsWith("main.mts")) && args.includes(run.id);
+}
+
+const linkedPaths = () => config.sandbox.linkedPaths ?? [];
+
+// The per issue package cache of the phone build goes with a leftover clone:
+// a run that died mid build may have left half written packages in it.
+async function dropBuildCache(issueId) {
+  if (!config.phone) return;
+  await removeBuildCache(issueId).catch((err) => console.error(`cleanup: build cache of ${issueId} not removed: ${err?.message ?? err}`));
+}
+
+// A run that was stopped or died leaves its clone behind, maybe with commits
+// the repo does not have yet. They are fetched out before anything looks at
+// the branch, and the clone goes: the next attempt gets a new one.
+async function retireLeftoverClone(repoRoot, issueId) {
+  const left = await retireRunClone({ repoRoot, dataDir, issueId, linkedPaths: linkedPaths() });
+  if (left.action === "kept") {
+    throw new LaunchError(409, "clone_stuck", `The working copy of the last attempt could not be cleared: ${left.reason} Fix that, or delete ${path.join(dataDir, "clones", issueId)} to drop its unsaved commits.`);
+  }
+  if (left.action === "removed") await dropBuildCache(issueId);
+}
+
+/** The ids of the runs that are queued, running or still closing down. */
+export async function liveRunIds(runsDir) {
+  const live = new Set();
+  for (const run of await readRuns(runsDir)) {
+    const now = effectiveRun(run);
+    if (now.status === "running" || now.status === "queued" || (await stillFinishing(run))) live.add(run.id);
+  }
+  return live;
+}
+
+/**
+ * Clears the clones of runs that are no longer alive, saving their commits
+ * first. Returns one line per clone: { id, action: "removed" | "kept", reason }.
+ */
+export function sweepRunClones({ repoRoot, runsDir, force = false }) {
+  return withRunLock(async () => {
+    // Asked again for every clone: retiring one takes a while, and a run
+    // that started meanwhile must keep the clone it just made.
+    const results = await sweepClones({ repoRoot, dataDir, isLive: async (id) => (await liveRunIds(runsDir)).has(id), linkedPaths: linkedPaths(), force });
+    for (const r of results) if (r.action === "removed") await dropBuildCache(r.id);
+    return results;
+  });
+}
+
+/**
+ * Everything dead runs left behind, in one go: clones (commits saved first),
+ * gateways, build containers, databases, networks and labelled volumes. With
+ * "sandbox.cleanupDays" also old build caches and walkthrough work files.
+ * For server start and before each run. Never throws: a cleanup problem must
+ * not stop a run. Returns the lines to log.
+ */
+export async function sweepLeftovers({ repoRoot, runsDir }) {
+  const lines = [];
+  try {
+    const clones = await sweepRunClones({ repoRoot, runsDir });
+    const ids = [...(await liveRunIds(runsDir))];
+    for (const c of clones) {
+      if (c.action === "removed") lines.push(`removed the clone of ${c.id} (${c.reason})`);
+      else if (c.reason !== "its run is alive") lines.push(`kept the clone of ${c.id}: ${c.reason}`);
+    }
+    const docker = await sweepDocker({ live: ids, issueIdRe });
+    const aged = await sweepAged({ days: config.sandbox.cleanupDays, live: ids, dataDir, issueIdRe });
+    lines.push(...reportLines(docker, aged));
+  } catch (err) {
+    lines.push(`could not finish: ${err?.message ?? err}`);
+  }
+  return lines;
+}
+
 // One launch at a time inside this process, so two quick clicks cannot both
 // pass the capacity check before either writes its queued file.
 let launching = Promise.resolve();
@@ -240,6 +321,11 @@ async function doStartRun({ issueId, brief = null, briefOnly = false, title: bri
     throw new LaunchError(409, "at_capacity", `${active.length} of ${maxAgents} agents busy. Raise the limit in Settings or wait.`);
   }
   const branch = branchFor(issueId);
+  const earlier = await readFile(path.join(runsDir, `${issueId}.json`), "utf8").then((text) => JSON.parse(text)).catch(() => null);
+  if (await stillFinishing(earlier)) {
+    throw new LaunchError(409, "still_finishing", `${issueId} is still closing its sandbox. Try again in a minute.`);
+  }
+  await retireLeftoverClone(repoRoot, issueId);
   // A rerun would stack new commits on an old attempt; a human decides.
   if (await branchExists(repoRoot, branch)) {
     throw new LaunchError(409, "branch_exists", `Branch ${branch} already exists. Delete it to rerun.`);
@@ -260,6 +346,8 @@ async function doStartRun({ issueId, brief = null, briefOnly = false, title: bri
     scope: scope ?? scopeOf(title),
     branch,
     base: baseRef,
+    // Set by the run when it makes its clone.
+    baseSha: null,
     status: "queued",
     outcome: null,
     startedAt: new Date().toISOString(),
@@ -316,7 +404,8 @@ export const FEEDBACK_MAX = 4000;
 
 // A change request from the owner: the same issue continues on its branch,
 // with the earlier commits, plan and report as the starting point. The workflow
-// is the one the run used, so a follow up behaves like the first attempt.
+// is the one the run used. `steps` names the ones this attempt needs, picked by
+// the lead; without it only a plan that is there already is left out.
 export function continueRun(opts) {
   const next = launching.then(() => doContinueRun(opts));
   launching = next.catch(() => {});
@@ -333,7 +422,7 @@ function workflowFromPhases(phases) {
   return { ...FULL_FEATURE, steps };
 }
 
-async function doContinueRun({ issueId, text, repoRoot, runsDir, ship = null }) {
+async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, ship = null }) {
   const file = path.join(runsDir, `${issueId}.json`);
   let prev;
   try {
@@ -346,13 +435,10 @@ async function doContinueRun({ issueId, text, repoRoot, runsDir, ship = null }) 
   }
   // "done" is written before the old process closes its sandbox, its Mongo
   // and Redis (same names as the next attempt's) and any auto PR push.
-  if (typeof prev.pid === "number" && pidAlive(prev.pid)) {
-    const cmdline = await readFile(`/proc/${prev.pid}/cmdline`, "utf8").catch(() => "");
-    const args = cmdline.split("\0");
-    if (args.some((a) => a.endsWith("main.mts")) && args.includes(issueId)) {
-      throw new LaunchError(409, "still_finishing", `${issueId} is still closing its sandbox. Try again in a minute.`);
-    }
+  if (await stillFinishing(prev)) {
+    throw new LaunchError(409, "still_finishing", `${issueId} is still closing its sandbox. Try again in a minute.`);
   }
+  await retireLeftoverClone(repoRoot, issueId);
   if (!(await branchExists(repoRoot, prev.branch))) {
     throw new LaunchError(404, "branch_missing", `Branch ${prev.branch} no longer exists`);
   }
@@ -369,6 +455,22 @@ async function doContinueRun({ issueId, text, repoRoot, runsDir, ship = null }) 
 
   const workflow = prev.workflow ?? workflowFromPhases(prev.phases ?? []);
   const iteration = (prev.iteration ?? 1) + 1;
+  const history = [
+    ...(prev.history ?? []),
+    {
+      iteration: prev.iteration ?? 1,
+      status: prev.status,
+      outcome: prev.outcome ?? null,
+      finishedAt: prev.finishedAt ?? null,
+      prUrl: prev.prUrl ?? null,
+    },
+  ];
+  let skip;
+  try {
+    skip = stepsToSkip(workflow, steps, { built: wasBuilt({ commits: prev.commits, history }), plan: prev.plan });
+  } catch (err) {
+    throw new LaunchError(400, "bad_steps", err.message);
+  }
   const at = new Date().toISOString();
   const run = {
     id: issueId,
@@ -376,22 +478,28 @@ async function doContinueRun({ issueId, text, repoRoot, runsDir, ship = null }) 
     scope: prev.scope,
     branch: prev.branch,
     base: prev.base ?? baseRef,
+    // Until the new attempt records its own, the last one's still describes the branch.
+    baseSha: prev.baseSha ?? null,
     status: "queued",
     outcome: null,
     startedAt: at,
     finishedAt: null,
     round: 1,
-    maxRounds: roundsOf(workflow),
-    plan: null,
+    maxRounds: roundsOf(workflow, skip),
+    // The walkthrough takes its checks from the plan, so a skipped one stays.
+    plan: workflow.steps.some((s) => s.kind === "plan") && !skip.includes("plan") ? null : (prev.plan ?? null),
+    skip,
+    open: openOf(prev),
     workflow,
     rounds: (prev.rounds ?? []).map((r) => ({ ...r, iteration: r.iteration ?? prev.iteration ?? 1 })),
-    phases: initialPhases(workflow),
+    phases: initialPhases(workflow, skip),
     commits: prev.commits ?? [],
     files: prev.files ?? [],
     // An open PR is found again by branch when the new commits are pushed.
     prUrl: null,
     prError: null,
-    artifactUrl: null,
+    // Without a new report the last one is still the page to read.
+    artifactUrl: skip.includes("report") ? (prev.artifactUrl ?? null) : null,
     error: null,
     iteration,
     // Set by "Fix review comments": push the fixes and merge when the review bot
@@ -399,16 +507,7 @@ async function doContinueRun({ issueId, text, repoRoot, runsDir, ship = null }) 
     ship,
     merge: null,
     feedback: [...(prev.feedback ?? []), { at, text, iteration }],
-    history: [
-      ...(prev.history ?? []),
-      {
-        iteration: prev.iteration ?? 1,
-        status: prev.status,
-        outcome: prev.outcome ?? null,
-        finishedAt: prev.finishedAt ?? null,
-        prUrl: prev.prUrl ?? null,
-      },
-    ],
+    history,
   };
   await writeFile(`${file}.launch.tmp`, JSON.stringify(run, null, 2));
   await rename(`${file}.launch.tmp`, file);

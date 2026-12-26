@@ -12,15 +12,18 @@ import {
   renderInto,
   settingsLinkParts,
   statusPill,
+  tabNote,
   text,
   titleCase,
   tokensLine,
   tokensTitle,
 } from "/ui.js";
+import { setupChanges } from "/changes.js";
 
 // A new tab (a live phone or browser stream, say) is one entry here plus
 // a panel with the id "panel-<key>" in index.html.
 export const TABS = [
+  { key: "lead", label: "Lead" },
   { key: "activity", label: "Activity" },
   { key: "plan", label: "Plan" },
   { key: "checks", label: "Checks" },
@@ -31,10 +34,6 @@ export const TABS = [
 ];
 
 const EVENTS_TIMEOUT_MS = 4000;
-const NOTE_TIMEOUT_MS = 8000;
-const NOTE_MAX = 1000;
-// The counter only shows when the limit is close enough to matter.
-const NOTE_COUNT_FROM = 800;
 // Slack in px before a scroll counts as "the user scrolled up".
 const STICK_SLACK_PX = 24;
 
@@ -51,12 +50,6 @@ const PHASE_LABEL = {
 const CHECK_LABEL = { pass: "Passed", fail: "Failed", human: "Needs a human" };
 const CHECK_ICON = { pass: "check", fail: "cross", human: "user" };
 
-const NOTE_ERRORS = {
-  empty_note: "Write a note first.",
-  forbidden: "This login is not allowed to send notes.",
-  bad_issue_id: "The server did not accept this run id.",
-};
-
 const ASK_TIMEOUT_MS = 15_000;
 const ASK_MAX = 4000;
 const ASK_COUNT_FROM = 3500;
@@ -67,7 +60,7 @@ const ASK_SENT_MS = 30_000;
 
 const ASK_ERRORS = {
   empty_feedback: "Write what should change first.",
-  already_running: "This run is already working. Send a note from Activity instead.",
+  already_running: "This run is already working. Tell its lead in the Lead tab instead.",
   at_capacity: "All agent slots are busy. Raise the limit in Settings or wait for a run to finish.",
   branch_missing: "The branch of this run is gone, so it cannot continue. Start a new run instead.",
   run_not_found: "The server no longer has this run.",
@@ -90,7 +83,6 @@ function attemptVerdict({ status, outcome }) {
 }
 
 // "tests/" or "test/" anywhere, or a *.test.ts style file name.
-const isTestPath = (path) => /tests?\//.test(path) || /\.test\.[cm]?[jt]sx?$/.test(path) || /_test\.dart$/.test(path);
 
 export function checkTally(checks) {
   const n = { pass: 0, fail: 0, human: 0 };
@@ -113,17 +105,6 @@ export function checkRow(check) {
       h("p", { class: "check-step" }, h("span", { class: "sr-only" }, `${CHECK_LABEL[check.result]}: `), check.step),
       check.evidence ? h("code", { class: "check-evidence" }, check.evidence) : null,
     ),
-  );
-}
-
-function tabNote({ iconName, title, body, action, tone }) {
-  return h(
-    "div",
-    { class: "tab-note", dataset: { tone: tone ?? "neutral" } },
-    iconName ? h("span", { class: "tab-note-icon" }, icon(iconName)) : null,
-    h("p", { class: "tab-note-title" }, title),
-    body ? h("p", { class: "tab-note-body" }, body) : null,
-    action ?? null,
   );
 }
 
@@ -210,18 +191,12 @@ export function renderMarkdown(source) {
 
 // ---------- setup ----------
 
-export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
+export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge }) {
   const $ = (id) => document.getElementById(id);
   const dom = {
     tabs: $("run-tabs"),
     feed: $("feed"),
     feedJump: $("feed-jump"),
-    notes: $("notes"),
-    noteInput: $("note-input"),
-    noteSend: $("note-send"),
-    noteSendLabel: $("note-send-label"),
-    noteCount: $("note-count"),
-    noteError: $("note-error"),
     reportView: $("report-view"),
     ask: $("ask"),
     askHistory: $("ask-history"),
@@ -249,8 +224,6 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
   // The user's tab for this run; null follows what the run needs most.
   let picked = null;
   let shownTab = null;
-  let sending = false;
-  const drafts = {};
   // Change requests, per run id: the draft, an error, or the attempt a sent
   // request started. One request at a time across runs.
   const asks = {};
@@ -280,6 +253,8 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
     iteration: 1,
     attempts: 0,
   };
+
+  const changes = setupChanges({ panel: dom.panels.changes, onCount: () => paintTabs() });
 
   // ---------- tabs ----------
 
@@ -320,7 +295,10 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
   });
 
   function autoTab() {
-    if (!run || isActive(run)) return "activity";
+    // A run that ends must not pull the owner out of the conversation.
+    if (shownTab === "lead") return "lead";
+    // Who may not talk to the lead watches the agents instead.
+    if (!run || isActive(run)) return run && ctx.canStartRuns ? "lead" : "activity";
     if (run.artifactUrl) return "report";
     if (run.rounds.length) return "checks";
     if (run.status === "done" && (run.files.length || run.commits.length)) return "changes";
@@ -362,6 +340,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
       shownTab = active;
       revealTab(tabButtons[active]);
       if (active === "activity") pinFeed();
+      if (active === "changes") void changes.poll();
       onTabShown?.(active);
     }
   }
@@ -379,6 +358,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
 
   function tabCount(key) {
     if (!run) return null;
+    if (key === "lead") return leadBadge(run.id);
     if (key === "activity") return run.status === "running" ? { tone: "live", text: "" } : null;
     if (key === "checks") {
       const latest = checkRounds()[0];
@@ -390,7 +370,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
       return { tone, text: `${passed}/${latest.checks.length}` };
     }
     if (key === "changes") {
-      const n = run.files.length || run.commits.length;
+      const n = changes.count();
       return n ? { tone: "neutral", text: String(n) } : null;
     }
     if (key === "report") return run.artifactUrl ? { tone: "done", text: "" } : null;
@@ -411,10 +391,9 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
     }
     paintTabs();
     paintFeedPlaceholder();
-    paintNotes();
     renderPlan();
     renderChecks();
-    renderChanges();
+    changes.render(run, ctx.canStartRuns);
     renderReport();
     renderLive();
     renderAsk();
@@ -431,7 +410,6 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
 
   function switchRun() {
     if (runId) {
-      drafts[runId] = dom.noteInput.value;
       askFor(runId).draft = dom.askInput.value;
     }
     runId = run?.id ?? null;
@@ -444,9 +422,6 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
     }
     shownTab = null;
     resetFeed();
-    dom.noteInput.value = runId ? (drafts[runId] ?? "") : "";
-    dom.noteError.textContent = "";
-    paintNoteCount();
     dom.askInput.value = runId ? askFor(runId).draft : "";
     paintAskCount();
     if (runId) poll();
@@ -603,114 +578,6 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
     });
   }
 
-  // ---------- changes ----------
-
-  function diffBar(added, removed) {
-    const total = added + removed;
-    const cells = 5;
-    const green = total ? Math.round((added / total) * cells) : 0;
-    const red = total ? cells - green : 0;
-    return h(
-      "span",
-      { class: "diff-bar", "aria-hidden": "true" },
-      Array.from({ length: cells }, (_, i) => h("i", { dataset: { kind: i < green ? "add" : i < green + red ? "del" : "none" } })),
-    );
-  }
-
-  function diffNumbers(added, removed) {
-    return h(
-      "span",
-      { class: "diff-numbers" },
-      h("span", { class: "diff-add" }, `+${added}`, h("span", { class: "sr-only" }, " lines added")),
-      h("span", { class: "diff-del" }, `\u2212${removed}`, h("span", { class: "sr-only" }, " lines removed")),
-    );
-  }
-
-  function sumFiles(files) {
-    return files.reduce((t, f) => ({ added: t.added + f.added, removed: t.removed + f.removed }), { added: 0, removed: 0 });
-  }
-
-  function renderChanges() {
-    const panel = dom.panels.changes;
-    renderInto(panel, JSON.stringify([run?.id, run?.files, run?.commits, run?.status]), () => {
-      if (!run) return null;
-      if (!run.files.length && !run.commits.length) {
-        return tabNote({
-          iconName: "commit",
-          title: isActive(run) ? "No changes yet" : "This run made no changes",
-          body: isActive(run) ? "Files and commits show here as the code writer works." : null,
-        });
-      }
-      const tests = run.files.filter((f) => isTestPath(f.path));
-      const code = run.files.filter((f) => !isTestPath(f.path));
-      const all = sumFiles(run.files);
-      const codeSum = sumFiles(code);
-      const testSum = sumFiles(tests);
-      return [
-        run.files.length
-          ? h(
-              "div",
-              { class: "change-totals" },
-              h("p", { class: "change-total" }, `${plural(run.files.length, "file")} changed`, diffNumbers(all.added, all.removed)),
-              h(
-                "p",
-                { class: "change-split" },
-                h("span", { class: "change-part" }, h("span", { class: "change-kind" }, "Code"), plural(code.length, "file"), diffNumbers(codeSum.added, codeSum.removed)),
-                h(
-                  "span",
-                  { class: "change-part" },
-                  h("span", { class: "change-kind", dataset: { kind: "test" } }, "Tests"),
-                  plural(tests.length, "file"),
-                  diffNumbers(testSum.added, testSum.removed),
-                ),
-              ),
-            )
-          : h("p", { class: "muted-note" }, "This run did not record its file list."),
-        run.files.length
-          ? h(
-              "ul",
-              { class: "files", "aria-label": "Changed files" },
-              [...code, ...tests].map((file) => {
-                const slash = file.path.lastIndexOf("/");
-                return h(
-                  "li",
-                  { class: "file" },
-                  diffBar(file.added, file.removed),
-                  h(
-                    "span",
-                    { class: "file-path", title: file.path },
-                    slash >= 0 ? h("span", { class: "file-dir" }, file.path.slice(0, slash + 1)) : null,
-                    h("span", { class: "file-name" }, file.path.slice(slash + 1)),
-                  ),
-                  isTestPath(file.path) ? h("span", { class: "file-tag" }, "test") : null,
-                  diffNumbers(file.added, file.removed),
-                );
-              }),
-            )
-          : null,
-        run.commits.length
-          ? h(
-              "section",
-              { class: "commit-block" },
-              h("h3", { class: "tab-heading" }, plural(run.commits.length, "commit")),
-              h(
-                "ul",
-                { class: "commits" },
-                run.commits.map((commit) =>
-                  h(
-                    "li",
-                    { class: "commit" },
-                    h("span", { class: "commit-sha" }, commit.sha.slice(0, 7)),
-                    h("span", { class: "commit-subject" }, commit.subject),
-                  ),
-                ),
-              ),
-            )
-          : null,
-      ];
-    });
-  }
-
   // ---------- report ----------
 
   function renderReport() {
@@ -750,7 +617,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
         // or same origin access to this dashboard.
         h("iframe", {
           class: "report-frame",
-          src: run.artifactUrl,
+          src: run.reportFrameUrl ?? run.artifactUrl,
           sandbox: "",
           title: `${run.id} report`,
           referrerpolicy: "no-referrer",
@@ -1097,6 +964,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
   }
 
   async function poll() {
+    void changes.poll();
     const target = runId;
     const current = getRun();
     if (!target || feed.busy || current?.id !== target) return;
@@ -1314,8 +1182,8 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
 
   function noteBubble(value) {
     const status = h("span", { class: "note-status" });
-    const el = h("li", { class: "note" }, h("span", { class: "note-who" }, icon("user"), "You"), h("p", { class: "note-text" }, value), status);
-    const bubble = { el, status, text: value, pending: false, delivered: false };
+    const el = h("li", { class: "note" }, h("span", { class: "note-who" }, icon("ask"), "Note to the agents"), h("p", { class: "note-text" }, value), status);
+    const bubble = { el, status, text: value, delivered: false };
     feed.bubbles.push(bubble);
     return bubble;
   }
@@ -1333,7 +1201,6 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
       const target = feed.currentPhase ? phaseLabel(feed.currentPhase) : "the next step";
       if (bubble) {
         bubble.delivered = true;
-        bubble.pending = false;
         setBubble(bubble, "delivered", `Delivered to ${target}`);
         return false;
       }
@@ -1342,13 +1209,6 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
       setBubble(fresh, "delivered", `Delivered to ${target}`);
       currentList().append(fresh.el);
       return true;
-    }
-    // The server's copy of a note sent from this page: adopt the bubble.
-    const mine = feed.bubbles.find((b) => b.pending && b.text === value);
-    if (mine) {
-      mine.pending = false;
-      setBubble(mine, "sent", "Sent");
-      return false;
     }
     const bubble = noteBubble(value);
     setBubble(bubble, "sent", "Sent");
@@ -1415,96 +1275,5 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked }) {
     return true;
   }
 
-  // ---------- notes ----------
-
-  function canNote() {
-    return Boolean(run && ctx.canStartRuns && isActive(run));
-  }
-
-  function paintNotes() {
-    dom.notes.hidden = !canNote();
-    dom.noteSend.setAttribute("aria-disabled", String(sending));
-    dom.noteInput.readOnly = sending;
-    const label = sending ? "Sending" : "Send";
-    if (dom.noteSendLabel.textContent !== label) dom.noteSendLabel.textContent = label;
-  }
-
-  function paintNoteCount() {
-    const length = dom.noteInput.value.length;
-    dom.noteCount.textContent = length >= NOTE_COUNT_FROM ? `${length}/${NOTE_MAX}` : "";
-  }
-
-  dom.noteInput.addEventListener("input", () => {
-    paintNoteCount();
-    if (dom.noteError.textContent) dom.noteError.textContent = "";
-    if (runId) drafts[runId] = dom.noteInput.value;
-  });
-
-  dom.noteInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      dom.notes.requestSubmit();
-    }
-  });
-
-  dom.notes.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (sending || !runId || !canNote()) return;
-    const value = dom.noteInput.value.trim();
-    if (!value) {
-      dom.noteError.textContent = NOTE_ERRORS.empty_note;
-      dom.noteInput.focus();
-      return;
-    }
-    const target = runId;
-    sending = true;
-    paintNotes();
-    // Shown at once; the server's event adopts it when it arrives.
-    const bubble = noteBubble(value);
-    bubble.pending = true;
-    setBubble(bubble, "sending", "Sending");
-    currentList().append(bubble.el);
-    paintFeedPlaceholder();
-    feed.stick = true;
-    pinFeed();
-
-    let error = null;
-    try {
-      const res = await fetch(`/api/runs/${encodeURIComponent(target)}/notes`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: value }),
-        signal: AbortSignal.timeout(NOTE_TIMEOUT_MS),
-      });
-      const answer = await res.json().catch(() => null);
-      if (!res.ok) {
-        error = NOTE_ERRORS[text(answer?.error)] ?? text(answer?.message) ?? `The server refused the note (${res.status}).`;
-      }
-    } catch {
-      error = "No answer from the dashboard server. The note may not have arrived.";
-    }
-    sending = false;
-    if (target !== runId) {
-      // switchRun saved the text as a draft; a sent note must not come back.
-      if (!error && drafts[target]?.trim() === value) drafts[target] = "";
-      paintNotes();
-      return;
-    }
-    if (error) {
-      bubble.el.remove();
-      feed.bubbles = feed.bubbles.filter((b) => b !== bubble);
-      paintFeedPlaceholder();
-      dom.noteError.textContent = error;
-    } else {
-      if (bubble.el.dataset.state === "sending") setBubble(bubble, "sent", "Sent");
-      dom.noteInput.value = "";
-      drafts[target] = "";
-      paintNoteCount();
-      announce?.("Note sent. It reaches the next step that starts.");
-    }
-    paintNotes();
-    dom.noteInput.focus();
-  });
-
-  return { render, poll, showTab, openTab, revealPhase, openAsk };
+  return { render, poll, showTab, openTab, revealPhase, openAsk, leadPanel: () => (run && activeTab() === "lead" ? dom.panels.lead : null) };
 }

@@ -277,3 +277,15 @@ export function settingsLinkParts(message, onFollow) {
 export function idChip(id) {
   return h("span", { class: "id-chip" }, id);
 }
+
+// An empty tab: what is missing and why.
+export function tabNote({ iconName, title, body, action, tone }) {
+  return h(
+    "div",
+    { class: "tab-note", dataset: { tone: tone ?? "neutral" } },
+    iconName ? h("span", { class: "tab-note-icon" }, icon(iconName)) : null,
+    h("p", { class: "tab-note-title" }, title),
+    body ? h("p", { class: "tab-note-body" }, body) : null,
+    action ?? null,
+  );
+}

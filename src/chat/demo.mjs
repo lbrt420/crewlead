@@ -14,6 +14,13 @@ export async function demoLead(deps, { chat, prompt, turn }) {
     return "I would stop these and keep the shop on port 3000. Nothing stops before your OK.";
   }
   if (chat.kind === "general") return "This is the demo, so I only have one answer. On a real project I can explain the code, tell you how runs are going, or open a feature chat.";
+  if (chat.runId && !chat.plan) {
+    const run = JSON.parse(await callTool(deps, chat.id, "run_status", {}));
+    if (run.status !== "running") return `The agents are ${run.status}. The Report tab has what they built. Tell me what should be different and I start another attempt.`;
+    if (/\?/.test(prompt.split("\n").at(-1))) return `Going well. They are on **${run.steps.find((s) => s.status === "running")?.step ?? "the first step"}** now, and nothing needs you.`;
+    await callTool(deps, chat.id, "note_to_agents", { text: prompt.split("\n").at(-1) });
+    return "Passed on. The next step that starts reads it, not the one working now.";
+  }
   if (chat.plan?.status === "approved") return "The agents are on it. I will tell you when they finish or get stuck.";
   if (chat.delivered <= 1) {
     return "I looked at the shelf page. It has no sorting yet, and the genre filter keeps its choice in the URL.\n\nShould sorting work the same way? I recommend yes, so a shared link keeps the order.";

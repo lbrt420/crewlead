@@ -2,16 +2,13 @@
 // Each write goes to a temp file first and is renamed into place, so the
 // dashboard never reads a half written file.
 
-import { execFile } from "node:child_process";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { promisify } from "node:util";
 import { dataDir } from "./config.mjs";
 import { roundsOf } from "../public/workflow-rules.js";
 import { initialPhases } from "./pipeline.mjs";
-
-const exec = promisify(execFile);
+import { safeGit } from "./lib/safe-git.mjs";
 
 // "setup", "pr", or the key of a workflow step ("plan", "review-2", ...).
 export type PhaseKey = string;
@@ -82,6 +79,12 @@ export interface Run {
   scope: string;
   branch: string;
   base: string;
+  // The commit the work is measured against, recorded by the host when it
+  // made the run's clone. Host checks use this, never the ref name above.
+  baseSha?: string | null;
+  // The commit the branch was on at the run's last fetch out of the sandbox.
+  // The steps checked that one, so only that one is pushed from the dashboard.
+  headSha?: string | null;
   status: RunStatus;
   // "ready": walkthrough passed. "needs_human": still failing after the last
   // fix round, or nothing it could check. Null while running.
@@ -91,6 +94,10 @@ export interface Run {
   round: number;
   maxRounds: number;
   plan: string | null;
+  // Keys of the steps this attempt leaves out, picked by the lead.
+  skip?: string[];
+  // What no step has settled yet, over all attempts: see runFlow.
+  open?: { unreviewed: boolean; attention: string[] };
   // The run's own copy: editing a workflow never changes a run that uses it.
   workflow: Workflow;
   rounds: WalkRound[];
@@ -138,7 +145,7 @@ export class RunState {
       base: string;
       workflow: Workflow;
       // A change request continues an earlier run on the same branch.
-      carry?: Pick<Run, "iteration" | "feedback" | "history" | "commits" | "rounds" | "files" | "ship">;
+      carry?: Pick<Run, "iteration" | "feedback" | "history" | "commits" | "rounds" | "files" | "ship" | "plan" | "skip" | "open" | "artifactUrl">;
     },
   ) {
     this.file = path.join(dataDir, "runs", `${init.id}.json`);
@@ -148,21 +155,24 @@ export class RunState {
       scope: init.scope,
       branch: init.branch,
       base: init.base,
+      baseSha: null,
       status: "running",
       outcome: null,
       startedAt: now(),
       finishedAt: null,
       round: 1,
-      maxRounds: roundsOf(init.workflow),
+      maxRounds: roundsOf(init.workflow, init.carry?.skip),
+      skip: init.carry?.skip ?? [],
+      open: init.carry?.open ?? { unreviewed: false, attention: [] },
       workflow: init.workflow,
-      plan: null,
+      plan: init.carry?.plan ?? null,
       rounds: init.carry?.rounds ?? [],
-      phases: initialPhases(init.workflow) as Phase[],
+      phases: initialPhases(init.workflow, init.carry?.skip) as Phase[],
       commits: init.carry?.commits ?? [],
       files: init.carry?.files ?? [],
       prUrl: null,
       prError: null,
-      artifactUrl: null,
+      artifactUrl: init.carry?.artifactUrl ?? null,
       error: null,
       iteration: init.carry?.iteration ?? 1,
       ship: init.carry?.ship ?? null,
@@ -204,7 +214,7 @@ export class RunState {
     return this.save();
   }
 
-  set<K extends "plan" | "outcome" | "prUrl" | "prError" | "artifactUrl" | "videoUrl" | "webVideoUrl" | "round" | "merge">(key: K, value: Run[K]) {
+  set<K extends "plan" | "outcome" | "prUrl" | "prError" | "artifactUrl" | "videoUrl" | "webVideoUrl" | "round" | "merge" | "open" | "baseSha" | "headSha">(key: K, value: Run[K]) {
     this.run[key] = value;
     return this.save();
   }
@@ -218,9 +228,9 @@ export class RunState {
   // agent says it did.
   async refreshGit(shas: string[]) {
     this.run.commits = await Promise.all(
-      shas.map(async (sha) => ({ sha, subject: await gitOut(this.repoRoot, ["log", "-1", "--format=%s", sha]) })),
+      shas.map(async (sha) => ({ sha, subject: await gitOut(this.repoRoot, ["log", "-1", "--no-show-signature", "--format=%s", sha]) })),
     );
-    const numstat = await gitOut(this.repoRoot, ["diff", "--numstat", `${this.run.base}...${this.run.branch}`]);
+    const numstat = await gitOut(this.repoRoot, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", `${this.run.baseSha ?? this.run.base}...refs/heads/${this.run.branch}`]);
     this.run.files = numstat
       .split("\n")
       .filter(Boolean)
@@ -284,11 +294,6 @@ export class RunState {
   }
 }
 
-async function gitOut(repoRoot: string, args: string[]): Promise<string> {
-  try {
-    const { stdout } = await exec("git", ["-C", repoRoot, ...args], { maxBuffer: 8 * 1024 * 1024 });
-    return stdout.trim();
-  } catch {
-    return "";
-  }
-}
+// These read commits an agent wrote, so the owner's git settings must not
+// start a program over them (see lib/safe-git.mjs).
+const gitOut = (repoRoot: string, args: string[]): Promise<string> => safeGit(repoRoot, args).catch(() => "");

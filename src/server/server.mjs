@@ -3,20 +3,23 @@
 //   npm start
 //   npm run demo   (sample data, starts nothing)
 //
-// Binds to 127.0.0.1 only: logs can quote code and issue text, so this must
-// never be reachable from the network without auth in front of it.
-// Env: LINEAR_API_KEY (issue picker), ALLOWED_LOGINS (Tailscale logins that
-// may start runs, comma separated), MAX_AGENTS (only the default for
-// the agents at once setting, which lives in settings.json).
+// Binds to 127.0.0.1 only. Everything but the app shell needs a paired
+// browser (see auth.mjs): logs can quote code and issue text, and every
+// button here spends money or writes to the repo.
+// Env: LINEAR_API_KEY (issue picker), ALLOWED_LOGINS (the only Tailscale
+// logins a paired browser may come in as, comma separated), MAX_AGENTS (only
+// the default for the agents at once setting, which lives in settings.json).
 
 import { createServer } from "node:http";
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { prNumberOf, reviewRequest, ReviewError, tryMerge } from "./review.mjs";
-import { continueRun, createLinearIssue, effectiveRun, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, withRunLock } from "./launcher.mjs";
-import { baseRef, branchFor, config, configText, dataDir, demo, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mjs";
+import { continueRun, createLinearIssue, effectiveRun, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mjs";
+import { baseRef, branchFor, config, configDir, configText, dataDir, demo, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mjs";
 import { leadCheckout } from "../chat/checkout.mjs";
 import { demoLead } from "../chat/demo.mjs";
+import { demoChanges } from "./demo-changes.mjs";
+import { ChangesError, RunChanges } from "./changes.mjs";
 import { LeadEngine } from "../chat/engine.mjs";
 import { ChatError, ChatService } from "../chat/service.mjs";
 import { ChatStore } from "../chat/store.mjs";
@@ -27,7 +30,9 @@ import { MODELS } from "../models.mjs";
 import { WorkflowError, WorkflowStore } from "../workflows.mjs";
 import { PrError, pushAndOpenPr } from "../pr.mjs";
 import { MAX_AGENTS_LIMIT, readSettings, writeSettings } from "../settings.mjs";
-import { alertFor, isPushEndpoint, publicKey, PushStore, sendEmptyPush } from "./push.mjs";
+import { alertFor, ensurePushKeys, isPushEndpoint, publicKey, PushStore, sendEmptyPush } from "./push.mjs";
+import { failureBudget, hostAllowed, isHttps, isProxied, OwnerAuth, rateLimiter, sameOrigin } from "./auth.mjs";
+import { pairingLinks } from "./pair.mjs";
 import { listRunners, stopRunners } from "./runners.mjs";
 import { randomUUID } from "node:crypto";
 
@@ -135,12 +140,90 @@ async function readLogTail(issueId, agent) {
   }
 }
 
-// Blocks DNS rebinding: a web page cannot point its own hostname at
-// 127.0.0.1 and read the logs. tailscale serve keeps the ts.net Host.
-function isAllowedHost(host) {
-  if (!host) return false;
-  const name = host.replace(/:\d+$/, "");
-  return name === "127.0.0.1" || name === "localhost" || name.endsWith(".ts.net");
+// The demo keeps its token and sessions in memory: nothing is written into
+// the demo folder, and every start begins unpaired.
+const auth = new OwnerAuth({ dir: demo ? null : configDir, allowedLogins });
+
+// The app loads only its own files. Inline style attributes are set by the
+// page's own scripts (animation delays), and the live phone frame is a blob.
+const APP_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+const BASE_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+  "content-security-policy": APP_CSP,
+};
+
+// What the browser needs before it can know whether it is paired. Nothing in
+// public/ is private; everything else waits behind the owner check.
+const SHELL_TYPES = new Set([".html", ".js", ".css", ".svg", ".png", ".ttf", ".woff2", ".webmanifest"]);
+function isShellRequest(req, pathname) {
+  if (req.method !== "GET" || pathname.startsWith("/api/") || pathname.startsWith("/reports/")) return false;
+  return pathname === "/" || SHELL_TYPES.has(path.extname(pathname).toLowerCase());
+}
+
+const limit = rateLimiter();
+function tooMany(res, key, max, windowMs = 60_000) {
+  const wait = limit(key, max, windowMs);
+  if (!wait) return false;
+  res.setHeader("retry-after", String(wait));
+  send(res, 429, { error: "rate_limited", message: `Too many requests. Try again in ${wait} seconds.` });
+  return true;
+}
+
+// Who did what: one line in the server log and one in audit.jsonl. Only the
+// path is kept, never a query string, so a pairing token cannot land here.
+const auditFile = demo ? null : path.join(dataDir, "audit.jsonl");
+function audit(actor, action, status) {
+  const entry = { at: new Date().toISOString(), actor, action: action.slice(0, 200), status };
+  console.log(`audit ${entry.at} ${entry.actor} ${entry.action} ${status}`);
+  if (auditFile) appendFile(auditFile, `${JSON.stringify(entry)}\n`, { mode: 0o600 }).catch((err) => console.error(`audit: ${err?.message ?? err}`));
+}
+
+const pairFailures = failureBudget({ max: 10, windowMs: 60_000 });
+
+// Pairing: the link from `npm run pair` (GET), or the same token pasted into
+// the pairing screen (POST, for a home screen app that cannot open links).
+async function pairRoute(req, res, url) {
+  if (req.method !== "GET" && req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
+  const pasted = req.method === "POST";
+  if (pasted && !sameOrigin(req)) return send(res, 403, { error: "forbidden" });
+  const token = pasted ? (await readJsonBody(req))?.token : url.searchParams.get("token");
+  const tokenOk = auth.checkToken(token);
+  let problem = tokenOk ? auth.loginProblem(req) : "bad_token";
+  // Opening the session checks the token once more, against the secret as it
+  // is on disk right now: a reset a moment ago must win.
+  const session = problem ? null : auth.openSession(token);
+  if (!problem && !session) problem = "bad_token";
+  if (problem) {
+    // Anyone who reaches the port can fail here as often as they like. Past
+    // the budget a failure gets a 429 and is no longer logged, so it cannot
+    // fill audit.jsonl. A correct token is never held back.
+    const spent = pairFailures.fail();
+    if (spent === "ok") audit("unpaired", "pair refused", 403);
+    else if (spent === "first_over") audit("unpaired", "pair refused, more refusals in this minute are not logged", 429);
+    const status = spent === "ok" ? 403 : 429;
+    const message =
+      problem !== "bad_token"
+        ? "This Tailscale login is not in ALLOWED_LOGINS."
+        : "This pairing link is not valid. Run npm run pair on the computer for a new one.";
+    return pasted ? send(res, status, { error: problem, message }) : send(res, status, `${message}\n`, "text/plain; charset=utf-8");
+  }
+  res.setHeader("set-cookie", auth.cookieHeader(session, { secure: isHttps(req) }));
+  audit(String(req.headers["tailscale-user-login"] ?? "").toLowerCase() || "local", "pair", pasted ? 204 : 303);
+  // The redirect takes the token out of the address bar and the history.
+  res.writeHead(pasted ? 204 : 303, { "cache-control": "no-store", ...(pasted ? {} : { location: "/" }) });
+  return res.end();
 }
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
@@ -151,8 +234,9 @@ function send(res, status, body, type = "application/json; charset=utf-8") {
 // Report pages are written by an agent, so they are untrusted. The sandbox
 // CSP gives them an opaque origin with scripts off: a page cannot call this
 // API (a run start would carry the viewer's Tailscale identity).
+// Only the dashboard itself may frame a report.
 const REPORT_CSP =
-  "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src data:";
+  "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src data:; frame-ancestors 'self'";
 
 // Opened as a page of its own (a new tab, or the home screen app, which has
 // no back button), a report gets the dashboard's own frame with a way back.
@@ -196,9 +280,22 @@ function reportShell(issueId) {
 </html>`;
 }
 
+// The Report tab shows the page in a sandboxed frame, which gets no session
+// cookie. The run list hands the page the ticket address to frame instead.
+function withReportFrame(run) {
+  const m = typeof run.artifactUrl === "string" ? /^\/reports\/([^/]+)\/(?:index\.html)?$/.exec(run.artifactUrl) : null;
+  if (!m || !ISSUE_ID.test(m[1])) return run;
+  return { ...run, reportFrameUrl: `/reports/${m[1]}/k/${auth.reportTicket(m[1])}/index.html` };
+}
+
+const REPORT_FILE = /^[\w.-]+\.(html|png|jpe?g|webp|mp4)$/i;
+
+// For the owner. The page itself is never served from here: the request moves
+// on to an address that carries a ticket, because the sandboxed page cannot
+// send the session cookie for its own pictures and video.
 async function serveReport(res, issueId, file, req) {
   const name = file || "index.html";
-  if (!ISSUE_ID.test(issueId) || !/^[\w.-]+\.(html|png|jpe?g|webp|mp4)$/i.test(name)) {
+  if (!ISSUE_ID.test(issueId) || !REPORT_FILE.test(name)) {
     return send(res, 404, { error: "not_found" });
   }
   // Browsers mark a top level page load with Sec-Fetch-Dest: document; the
@@ -208,21 +305,31 @@ async function serveReport(res, issueId, file, req) {
     if (!exists) return send(res, 404, { error: "not_found" });
     res.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
-      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-src 'self'",
-      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-src 'self'; frame-ancestors 'none'",
       "cache-control": "no-store",
     });
     return res.end(reportShell(issueId));
   }
+  res.writeHead(302, { location: `/reports/${issueId}/k/${auth.reportTicket(issueId)}/${name}`, "cache-control": "no-store" });
+  return res.end();
+}
+
+// Reached with a ticket in the path, so no cookie is needed. Report pages are
+// agent written: every file goes out under the sandbox policy.
+async function serveReportFile(req, res, issueId, ticket, file) {
+  const name = file || "index.html";
+  if (!ISSUE_ID.test(issueId) || !REPORT_FILE.test(name)) return send(res, 404, { error: "not_found" });
+  if (!auth.checkReportTicket(issueId, ticket)) {
+    return send(res, 401, { error: "ticket_expired", message: "This report link has expired. Open the report from the dashboard again." });
+  }
+  res.setHeader("content-security-policy", REPORT_CSP);
+  res.setHeader("x-frame-options", "SAMEORIGIN");
   // iPhone Safari only plays a video served in byte ranges.
   if (name.endsWith(".mp4")) return serveVideo(req, res, path.join(reportsDir, issueId, name));
   try {
     const body = await readFile(path.join(reportsDir, issueId, name));
     res.writeHead(200, {
       "content-type": MIME[path.extname(name).toLowerCase()] ?? "application/octet-stream",
-      "content-security-policy": REPORT_CSP,
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
       "cache-control": "no-store",
     });
     res.end(body);
@@ -255,7 +362,6 @@ async function serveVideo(req, res, file) {
     "content-length": end - start + 1,
     "accept-ranges": "bytes",
     ...(m ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
-    "x-content-type-options": "nosniff",
     "cache-control": "no-store",
   });
   const fh = await open(file, "r");
@@ -287,7 +393,7 @@ async function openPrForRun(issueId, allowSensitive) {
   const raw = await readFile(file, "utf8").catch(() => null);
   if (!raw) throw new PrError(404, "run_not_found", `${issueId} has no run`);
   const run = effectiveRun(JSON.parse(raw));
-  const url = await pushAndOpenPr({ repoRoot, run, allowSensitive });
+  const { url } = await pushAndOpenPr({ repoRoot, run, allowSensitive });
   // The run process has ended (status done), so the server is the only writer.
   const updated = {
     ...run,
@@ -302,22 +408,6 @@ async function openPrForRun(issueId, allowSensitive) {
   await writeFile(`${file}.pr.tmp`, JSON.stringify(updated, null, 2));
   await rename(`${file}.pr.tmp`, file);
   return updated;
-}
-
-// Starting a run spends the Max plan and writes to the repo, so it needs more
-// than "is on the tailnet": a same origin request (no CSRF from other sites)
-// from an allowed Tailscale login, or a direct local request on this machine.
-function canStartRuns(req) {
-  const host = req.headers.host ?? "";
-  const origin = req.headers.origin;
-  let originHost = null;
-  try {
-    originHost = origin ? new URL(origin).host : null;
-  } catch {
-    // "null" or a garbage Origin is treated as cross site.
-  }
-  if (!originHost || originHost !== host) return false;
-  return canStartRunsForGet(req);
 }
 
 async function readJsonBody(req, limit = 2048) {
@@ -335,6 +425,8 @@ async function readJsonBody(req, limit = 2048) {
   }
 }
 
+// A note for the agents of a running run. The next phase that starts puts
+// every note in its prompt; a phase already working does not see it.
 async function addNote(issueId, text) {
   const at = new Date().toISOString();
   if (demo) return { at, text };
@@ -345,6 +437,7 @@ async function addNote(issueId, text) {
   return { at, text };
 }
 
+const runChanges = new RunChanges({ repoRoot });
 const getRun = async (id) => (await listRuns()).find((r) => r.id === id) ?? null;
 
 // Demo chats are written to a throwaway folder, never into the repo.
@@ -374,6 +467,7 @@ const chats = new ChatService({
     ids.forEach((id) => demoStopped.add(id));
     return Object.fromEntries(ids.map((id) => [id, "stopped"]));
   },
+  issueText: (id) => readFile(path.join(issuesDir, `${id}.md`), "utf8").catch(() => null),
   startRun: demo ? async () => ({ id: "DEMO-12" }) : (o) => startRun({ ...o, repoRoot, runsDir, issuesDir }),
 });
 const runnerOptions = { agentAvd: config.phone?.avd ?? null };
@@ -401,26 +495,18 @@ const toolDeps = {
       if (run?.status !== "running" && run?.status !== "queued") throw new Error("The agents are not running. Use request_changes.");
       return addNote(id, text);
     },
-    continue: (issueId, text) => {
+    continue: (issueId, text, steps) => {
       if (text.length > FEEDBACK_MAX) throw new Error(`Keep it under ${FEEDBACK_MAX} characters`);
-      return continueRun({ issueId, text, repoRoot, runsDir });
+      return continueRun({ issueId, text, steps, repoRoot, runsDir });
     },
     stop: (issueId) => stopRun({ issueId, runsDir }),
   },
 };
 
-// Chats hold the owner's own words, so reading them needs the same login as
-// starting runs.
-// Workflow instructions are the owner's words and steer what agents do, so
-// they need the same login as starting runs.
 async function workflowRoute(req, res, url) {
   const [, , , id, action] = url.pathname.split("/");
-  if (req.method === "GET" && !id) {
-    if (!canStartRunsForGet(req)) return send(res, 403, { error: "forbidden" });
-    return send(res, 200, await workflowStore.read());
-  }
+  if (req.method === "GET" && !id) return send(res, 200, await workflowStore.read());
   if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
-  if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
   let saved = null;
   if (!id) saved = await workflowStore.save(await readJsonBody(req, 256 * 1024));
   else if (action === "delete") await workflowStore.remove(id);
@@ -432,10 +518,9 @@ async function workflowRoute(req, res, url) {
 async function chatRoute(req, res, url) {
   const [, , , id, action] = url.pathname.split("/");
   if (req.method === "GET") {
-    if (!canStartRunsForGet(req)) return send(res, 403, { error: "forbidden" });
     if (!id) {
       const all = await chatStore.list();
-      return send(res, 200, all.map((c) => ({ id: c.id, kind: c.kind, title: c.title, runId: c.runId, planWaiting: c.plan?.status === "waiting", actionWaiting: c.action?.status === "waiting", filedAs: c.plan?.status === "filed" ? c.plan.issueId : null, updatedAt: c.updatedAt, busy: engine.activity(c.id).busy })));
+      return send(res, 200, all.map((c) => ({ id: c.id, kind: c.kind, title: c.title, runId: c.runId, planWaiting: c.plan?.status === "waiting", actionWaiting: c.action?.status === "waiting", filedAs: c.plan?.status === "filed" ? c.plan.issueId : null, updatedAt: c.updatedAt, leadAt: c.leadAt ?? null, busy: engine.activity(c.id).busy })));
     }
     const chat = action ? null : await chatStore.get(id);
     if (!chat) return send(res, 404, { error: "chat_not_found", message: "This chat is gone" });
@@ -445,7 +530,8 @@ async function chatRoute(req, res, url) {
     return send(res, 200, { chat: { ...shown, canFile: Boolean(chats.fileIssue) }, messages: all.slice(after), next: all.length, activity: engine.activity(id) });
   }
   if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
-  if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+  // Every new chat starts a lead, which is a Claude process.
+  if (!id && tooMany(res, "chat:new", 20)) return;
   const body = await readJsonBody(req, 64 * 1024);
   if (!id) return send(res, 201, { id: (await chats.open({ kind: body?.kind, text: body?.text })).id });
   if (action === "messages") return send(res, 201, await chats.send(id, body?.text));
@@ -462,11 +548,48 @@ const demoStart = Date.now();
 
 const server = createServer(async (req, res) => {
   try {
-    if (!isAllowedHost(req.headers.host)) return send(res, 421, { error: "misdirected" });
+    for (const [name, value] of Object.entries(BASE_HEADERS)) res.setHeader(name, value);
+    if (!hostAllowed(req.headers.host, config.publicHost)) return send(res, 421, { error: "misdirected" });
     const url = new URL(req.url ?? "/", "http://localhost");
 
+    if (url.pathname === "/pair") return await pairRoute(req, res, url);
+
+    // The lead's tools. Only the Claude process of a running turn knows the
+    // token, and a proxied request (tailscale serve) is never let in.
+    const mcpMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
+    if (mcpMatch) {
+      if (isProxied(req) || !engine.checkToken(mcpMatch[1], req.headers.authorization)) return send(res, 403, { error: "forbidden" });
+      if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
+      const answer = await handleRpc(toolDeps, mcpMatch[1], await readJsonBody(req, 256 * 1024));
+      if (answer) return send(res, 200, answer);
+      res.writeHead(202);
+      return res.end();
+    }
+
+    const ticketMatch = url.pathname.match(/^\/reports\/([^/]+)\/k\/([^/]+)\/([^/]*)$/);
+    if (ticketMatch && req.method === "GET") return await serveReportFile(req, res, ticketMatch[1], ticketMatch[2], ticketMatch[3]);
+
+    if (isShellRequest(req, url.pathname)) return await serveStatic(res, url.pathname);
+
+    // The one gate: every route below is the owner's.
+    const who = auth.who(req);
+    if (!who.ok) {
+      // A report link followed from elsewhere arrives without the strict
+      // cookie. The app opens that run instead, where the cookie is sent again.
+      const linked = req.method === "GET" && req.headers["sec-fetch-dest"] === "document" && url.pathname.match(/^\/reports\/([^/]+)\//);
+      if (linked && ISSUE_ID.test(linked[1])) {
+        res.writeHead(303, { location: `/?run=${linked[1]}&tab=report`, "cache-control": "no-store" });
+        return res.end();
+      }
+      return send(res, who.status, { error: who.error, message: who.message });
+    }
+    if (req.method !== "GET") {
+      // No CSRF from other sites: a state change must come from this page.
+      if (!sameOrigin(req)) return send(res, 403, { error: "forbidden" });
+      res.on("finish", () => audit(who.actor, `${req.method} ${url.pathname}`, res.statusCode));
+    }
+
     if (req.method === "POST" && url.pathname === "/api/runs") {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const body = await readJsonBody(req);
       const issueId = String(body?.issueId ?? "").toUpperCase();
       if (!trackerIdRe.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
@@ -475,12 +598,13 @@ const server = createServer(async (req, res) => {
       // the real server so the UI can be built and tested.
       if (demo) return send(res, ...fixtureStart(issueId));
       const run = await startRun({ issueId, workflowId, repoRoot, runsDir, issuesDir });
+      // The agents work either way; without a chat the first message opens one.
+      await chats.runStarted(run).catch((err) => console.error(`chats: ${err?.message ?? err}`));
       return send(res, 202, run);
     }
 
     const prMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/pr$/);
     if (req.method === "POST" && prMatch) {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const issueId = prMatch[1];
       if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
       // Empty body is fine (plain click); "allowSensitive" only after the user
@@ -503,7 +627,6 @@ const server = createServer(async (req, res) => {
     // branch with this text as the brief.
     const feedbackMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/feedback$/);
     if (req.method === "POST" && feedbackMatch) {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const issueId = feedbackMatch[1];
       if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
       const body = await readJsonBody(req);
@@ -523,7 +646,6 @@ const server = createServer(async (req, res) => {
     // run's PR and starts an attempt that fixes them, pushes and then merges.
     const reviewMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/review-fix$/);
     if (req.method === "POST" && reviewMatch) {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const issueId = reviewMatch[1];
       if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
       const run = JSON.parse(await readFile(path.join(runsDir, `${issueId}.json`), "utf8").catch(() => "null"));
@@ -541,36 +663,21 @@ const server = createServer(async (req, res) => {
 
     const stopMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/stop$/);
     if (req.method === "POST" && stopMatch) {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const issueId = stopMatch[1];
       if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
       if (demo) return send(res, 200, { stopping: true });
       return send(res, 200, await stopRun({ issueId, runsDir }));
     }
 
-    // A note for the agents of a running run. The next phase that starts puts
-    // every note in its prompt; a phase already working does not see it.
-    const noteMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/notes$/);
-    if (req.method === "POST" && noteMatch) {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
-      const issueId = noteMatch[1];
-      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
-      const body = await readJsonBody(req);
-      const text = typeof body?.text === "string" ? body.text.trim().slice(0, 1000) : "";
-      if (!text) return send(res, 400, { error: "empty_note", message: "Write a note first" });
-      return send(res, 201, await addNote(issueId, text));
-    }
-
-    // The lead's tools. Only the Claude process of a running turn knows the
-    // token, and a proxied request (tailscale serve) is never let in.
-    const mcpMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
-    if (mcpMatch) {
-      if (req.headers["x-forwarded-for"] || !engine.checkToken(mcpMatch[1], req.headers.authorization)) return send(res, 403, { error: "forbidden" });
-      if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
-      const answer = await handleRpc(toolDeps, mcpMatch[1], await readJsonBody(req, 256 * 1024));
-      if (answer) return send(res, 200, answer);
-      res.writeHead(202);
-      return res.end();
+    // The owner talks to the lead of a run from the run itself.
+    const leadMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/chat$/);
+    if (req.method === "POST" && leadMatch) {
+      const run = await getRun(leadMatch[1]);
+      if (!run) return send(res, 404, { error: "run_not_found", message: `No run for ${leadMatch[1]}` });
+      // The first message of a run opens its chat, so it counts as a new one.
+      if (tooMany(res, "chat:new", 20)) return;
+      const body = await readJsonBody(req, 64 * 1024);
+      return send(res, 201, { id: (await chats.sendToRun(run, body?.text)).id });
     }
 
     if (url.pathname === "/api/workflows" || url.pathname.startsWith("/api/workflows/")) return await workflowRoute(req, res, url);
@@ -578,12 +685,12 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/chats" || url.pathname.startsWith("/api/chats/")) return await chatRoute(req, res, url);
 
     if (req.method === "POST" && (url.pathname === "/api/push/subscribe" || url.pathname === "/api/push/unsubscribe")) {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const body = await readJsonBody(req);
       const endpoint = typeof body?.endpoint === "string" ? body.endpoint : "";
       if (!isPushEndpoint(endpoint)) return send(res, 400, { error: "bad_subscription", message: "Not a push service address" });
       if (demo) return send(res, 200, { subscribed: url.pathname.endsWith("/subscribe") });
       const subscribing = url.pathname.endsWith("/subscribe");
+      if (subscribing) await ensurePushKeys();
       await pushStore.update((st) => {
         st.subs = st.subs.filter((x) => x.endpoint !== endpoint);
         if (subscribing) st.subs.push({ endpoint, at: new Date().toISOString() });
@@ -592,7 +699,6 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/push/test") {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const body = await readJsonBody(req).catch(() => ({}));
       const endpoint = typeof body?.endpoint === "string" ? body.endpoint : "";
       if (demo) return send(res, 200, { sent: true });
@@ -608,7 +714,6 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/settings" && req.method === "POST") {
-      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
       const body = await readJsonBody(req);
       const patch = {};
       if ("autoPr" in (body ?? {})) {
@@ -637,6 +742,9 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { ...current, maxAgentsLimit: MAX_AGENTS_LIMIT });
     }
 
+    // Every lookup is a request to the tracker with the owner's key.
+    if (url.pathname === "/api/linear/issues" && tooMany(res, "linear", 60)) return;
+
     if (url.pathname === "/api/linear/issues" && demo) {
       const all = JSON.parse(await readFile(path.join(dataDir, "issues.json"), "utf8"));
       const q = (url.searchParams.get("q") ?? "").toLowerCase();
@@ -663,27 +771,25 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/capabilities") {
       return send(res, 200, {
         project: { name: config.name, issuePrefix: config.issuePrefix, baseBranch: config.baseBranch, reviewBot: config.reviewBot?.name ?? null },
-        canStartRuns: canStartRunsForGet(req),
+        // Kept for the page: whoever passed the gate is the owner.
+        canStartRuns: true,
         linearConfigured: Boolean(process.env.LINEAR_API_KEY || demo),
         maxAgents: demo ? fixtureSettings.maxAgents : (await readSettings(dataDir)).maxAgents,
         models: MODELS,
       });
     }
 
-    if (url.pathname === "/api/runs") {
-      const runs = await listRuns();
-      if (canStartRunsForGet(req)) return send(res, 200, runs);
-      // Same rule as /api/workflows: the owner's instructions need the login.
-      return send(res, 200, runs.map((r) => (r.workflow ? { ...r, workflow: { ...r.workflow, steps: r.workflow.steps.map(({ instructions: _, ...s }) => s) } } : r)));
-    }
+    if (url.pathname === "/api/runs") return send(res, 200, (await listRuns()).map(withReportFrame));
 
-    // What runs on the owner's computer is nobody else's business.
-    if (url.pathname === "/api/runners") {
-      if (!canStartRunsForGet(req)) return send(res, 403, { error: "forbidden" });
-      return send(res, 200, await currentRunners());
-    }
+    if (url.pathname === "/api/runners") return send(res, 200, await currentRunners());
 
-    if (url.pathname === "/api/push/key") return send(res, 200, { publicKey: await publicKey() });
+    // Read only: the key is made at start up, never by this request.
+    if (url.pathname === "/api/push/key") {
+      const key = await publicKey();
+      return key
+        ? send(res, 200, { publicKey: key })
+        : send(res, 503, { error: "push_not_ready", message: "Alerts are not set up yet. Restart the dashboard server and try again." });
+    }
 
     // Read by the service worker when an empty push arrives.
     if (url.pathname === "/api/push/latest") {
@@ -718,6 +824,17 @@ const server = createServer(async (req, res) => {
       return send(res, 200, await readEvents(issueId, after));
     }
 
+    const changesMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/changes(\/file)?$/);
+    if (changesMatch) {
+      // Each answer is a git process, in the sandbox while the run is live.
+      if (changesMatch[2] ? tooMany(res, "changes:file", 300) : tooMany(res, "changes:list", 120)) return;
+      const run = await getRun(changesMatch[1]);
+      if (!run) return send(res, 404, { error: "run_not_found", message: `No run for ${changesMatch[1]}` });
+      const file = url.searchParams.get("path");
+      if (demo) return send(res, 200, await demoChanges(run, changesMatch[2] ? file : null, demoStart));
+      return send(res, 200, changesMatch[2] ? await runChanges.patch(run, file) : await runChanges.files(run));
+    }
+
     const logMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/logs\/([^/]+)$/);
     if (logMatch) {
       const [, issueId, agent] = logMatch;
@@ -735,7 +852,7 @@ const server = createServer(async (req, res) => {
 
     return serveStatic(res, url.pathname);
   } catch (err) {
-    if (err instanceof LaunchError || err instanceof ChatError || err instanceof WorkflowError || err instanceof PrError || err instanceof ReviewError) {
+    if (err instanceof LaunchError || err instanceof ChatError || err instanceof WorkflowError || err instanceof PrError || err instanceof ChangesError || err instanceof ReviewError) {
       return send(res, err.status, { error: err.code, message: err.message });
     }
     console.error(err);
@@ -750,18 +867,6 @@ function fixtureStart(issueId) {
   if (issueId.endsWith("-998")) return [409, { error: "at_capacity", message: "1 of 1 agents busy" }];
   return [202, { id: issueId, title: "Fixture run", branch: branchFor(issueId), base: baseRef,
     status: "queued", startedAt: new Date().toISOString(), finishedAt: null, phases: [], commits: [], prUrl: null, error: null }];
-}
-
-// GET has no Origin header, so this only checks who is asking. The UI uses it
-// to hide the "New run" button; the POST check above is the real gate.
-function canStartRunsForGet(req) {
-  const login = String(req.headers["tailscale-user-login"] ?? "").toLowerCase();
-  if (login) return allowedLogins.includes(login);
-  // Came through a proxy without a login: not the owner at this computer,
-  // whatever the Host header says.
-  if (req.headers["x-forwarded-for"] || req.headers.forwarded) return false;
-  const name = (req.headers.host ?? "").replace(/:\d+$/, "");
-  return name === "127.0.0.1" || name === "localhost";
 }
 
 // Finished runs become phone alerts. A run counts once per start time, so a
@@ -888,8 +993,21 @@ if (!demo) {
   const tick = () => checkForAlerts().catch((err) => console.error(`alerts: ${err?.message ?? err}`));
   setInterval(tick, ALERT_EVERY_MS).unref();
   tick();
+  // What runs left behind that died while the server was down (a reboot, a
+  // crash). Each run does the same before it starts.
+  void sweepLeftovers({ repoRoot, runsDir }).then((lines) => {
+    for (const line of lines) console.log(`cleanup: ${line}`);
+  });
 }
 
+// Made here, so that reading the key later never has to write.
+ensurePushKeys().catch((err) => console.error(`push: ${err?.message ?? err}`));
+
 server.listen(port, "127.0.0.1", () => {
-  console.log(`Agent dashboard on http://127.0.0.1:${port}`);
+  const bound = server.address().port;
+  // PORT=0 (tests) picks a free port; the lead's tools must call that one.
+  engine.port = bound;
+  console.log(`Agent dashboard on http://127.0.0.1:${bound}`);
+  console.log("Pair a browser by opening this link. Anyone with it controls the dashboard:");
+  for (const link of pairingLinks(auth.token, bound, config.publicHost)) console.log(`  ${link}`);
 });
