@@ -4,17 +4,44 @@
 // the prompt: no tool starts a first run.
 
 import { stepsLine } from "../../public/workflow-rules.js";
+import { errorText, isRecord, isScope, SCOPES } from "../lib/guards.mts";
+import type { WorkflowStore } from "../workflows.mts";
+import type { Chat, ChatAction, ChatKind, IssueSummary, Plan, RunnerList, RunRecord } from "../types.mts";
 import { countOwnAttempt } from "./service.mts";
+import type { ChatStore } from "./store.mts";
 
 export class ToolError extends Error {}
 
 export const NOTE_MAX = 1000;
-const SCOPES = ["backend", "web", "app", "full stack"];
-const str = (description) => ({ type: "string", description });
-const list = (description) => ({ type: "array", items: { type: "string" }, minItems: 1, maxItems: 40, description });
-const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
+interface TextSpec {
+  type: "string";
+  description: string;
+  enum?: readonly string[];
+}
+interface ListSpec {
+  type: "array";
+  items: { type: "string" };
+  minItems: number;
+  maxItems: number;
+  description: string;
+}
+interface InputSchema {
+  type: "object";
+  properties: Record<string, TextSpec | ListSpec>;
+  required: string[];
+  additionalProperties: false;
+}
+interface Tool {
+  kinds: ChatKind[];
+  description: string;
+  inputSchema: InputSchema;
+}
 
-const TOOLS = {
+const str = (description: string): TextSpec => ({ type: "string", description });
+const list = (description: string): ListSpec => ({ type: "array", items: { type: "string" }, minItems: 1, maxItems: 40, description });
+const obj = (properties: InputSchema["properties"], required: string[] = []): InputSchema => ({ type: "object", properties, required, additionalProperties: false });
+
+const TOOLS: Record<string, Tool> = {
   propose_plan: {
     kinds: ["feature"],
     description: "Show the owner a plan card with an OK button. They can start the agents, or only file it as a tracker issue for later. You can do neither yourself. A new plan replaces one that is still waiting.",
@@ -79,35 +106,42 @@ const TOOLS = {
   },
 };
 
-export const toolsFor = (kind) =>
+export const toolsFor = (kind: ChatKind) =>
   Object.entries(TOOLS)
     .filter(([, t]) => t.kinds.includes(kind))
     .map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema }));
 
-function checkArgs(tool, args) {
+// What the lead passed, checked against the tool's schema: texts and lists apart.
+interface ToolArgs {
+  text: Partial<Record<string, string>>;
+  lists: Partial<Record<string, string[]>>;
+}
+
+function checkArgs(tool: Tool, args: unknown): ToolArgs {
   const { properties, required } = tool.inputSchema;
-  const out = {};
+  const out: ToolArgs = { text: {}, lists: {} };
   for (const [key, spec] of Object.entries(properties)) {
-    const v = args?.[key];
+    const v: unknown = isRecord(args) ? args[key] : undefined;
     if (v === undefined || v === null || v === "") {
       if (required.includes(key)) throw new ToolError(`${key} is required`);
       continue;
     }
     if (spec.type === "array") {
-      if (!Array.isArray(v) || !v.length || v.length > spec.maxItems || v.some((x) => typeof x !== "string" || x.length > 200)) throw new ToolError(`${key} must be a list of 1 to ${spec.maxItems} texts`);
-      out[key] = [...new Set(v)];
+      const texts = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length <= 200) : [];
+      if (!Array.isArray(v) || !v.length || v.length > spec.maxItems || texts.length !== v.length) throw new ToolError(`${key} must be a list of 1 to ${spec.maxItems} texts`);
+      out.lists[key] = [...new Set(texts)];
       continue;
     }
     if (typeof v !== "string") throw new ToolError(`${key} must be text`);
     if (v.length > 20_000) throw new ToolError(`${key} is too long`);
     if (spec.enum && !spec.enum.includes(v)) throw new ToolError(`${key} must be one of: ${spec.enum.join(", ")}`);
     // Invisible characters could hide words from the owner who approves this.
-    out[key] = v.replace(/\p{Cf}/gu, "").trim();
+    out.text[key] = v.replace(/\p{Cf}/gu, "").trim();
   }
   return out;
 }
 
-export function runSummary(run) {
+export function runSummary(run: RunRecord) {
   return {
     id: run.id,
     title: run.title,
@@ -125,29 +159,55 @@ export function runSummary(run) {
   };
 }
 
-// deps: { store, workflows, runs: { get, list, note, continue, stop }, runners, issues, issueIdRe, openChat, newId }
-export async function callTool(deps, chatId, name, rawArgs) {
+/** What the tools reach the rest of the portal through. */
+export interface ToolDeps {
+  store: ChatStore;
+  workflows: Pick<WorkflowStore, "read" | "find">;
+  runs: {
+    get(id: string): Promise<RunRecord | null>;
+    list(): Promise<RunRecord[]>;
+    note(id: string, text: string): Promise<unknown>;
+    continue(id: string, text: string, steps: string[]): Promise<Pick<RunRecord, "phases">>;
+    stop(id: string): Promise<unknown>;
+  };
+  runners(): Promise<RunnerList>;
+  issues(query: string): Promise<IssueSummary[]>;
+  issueIdRe: RegExp;
+  openChat(o: { title: string; text: string }): Promise<Chat>;
+  newId(): string;
+}
+
+/** `name` and `rawArgs` are whatever the lead sent. */
+export async function callTool(deps: ToolDeps, chatId: string, name: unknown, rawArgs: unknown): Promise<string> {
   const chat = await deps.store.get(chatId);
-  const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
-  if (!chat || !tool || !tool.kinds.includes(chat.kind)) throw new ToolError(`No tool ${name}`);
+  const tool = typeof name === "string" && Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
+  if (!chat || !tool || !tool.kinds.includes(chat.kind)) throw new ToolError(`No tool ${String(name)}`);
   const args = checkArgs(tool, rawArgs);
+  // checkArgs refused a call without its required arguments, so this never throws for those.
+  const need = (key: string): string => {
+    const v = args.text[key];
+    if (v === undefined) throw new ToolError(`${key} is required`);
+    return v;
+  };
 
   if (name === "list_workflows") {
     const { workflows, defaultId } = await deps.workflows.read();
     return JSON.stringify(workflows.map((w) => ({ name: w.name, default: w.id === defaultId, steps: stepsLine(w) })));
   }
   if (name === "propose_plan") {
-    const workflow = await deps.workflows.find(args.workflow ?? null).catch(() => {
+    const workflow = await deps.workflows.find(args.text.workflow ?? null).catch(() => {
       throw new ToolError("There is no workflow with that name. See list_workflows.");
     });
-    const issueId = args.issue_id?.toUpperCase() ?? null;
+    const issueId = args.text.issue_id?.toUpperCase() ?? null;
     if (issueId && !deps.issueIdRe.test(issueId)) throw new ToolError("issue_id is not a tracker issue id");
-    const plan = {
+    const scope = need("scope");
+    if (!isScope(scope)) throw new ToolError(`scope must be one of: ${SCOPES.join(", ")}`);
+    const plan: Plan = {
       id: deps.newId(),
-      title: args.title.slice(0, 160),
-      scope: args.scope,
-      summary: args.summary,
-      brief: args.brief,
+      title: need("title").slice(0, 160),
+      scope,
+      summary: need("summary"),
+      brief: need("brief"),
       issueId,
       workflowId: workflow.id,
       status: "waiting",
@@ -163,7 +223,7 @@ export async function callTool(deps, chatId, name, rawArgs) {
     return "The plan card is on the owner's screen. End your turn now and wait for their answer.";
   }
   if (name === "run_status") {
-    const id = chat.kind === "feature" ? chat.runId : args.run_id?.toUpperCase();
+    const id = chat.kind === "feature" ? chat.runId : args.text.run_id?.toUpperCase();
     if (!id) throw new ToolError(chat.kind === "feature" ? "No agents have started for this feature yet" : "run_id is required");
     const run = await deps.runs.get(id);
     if (!run) throw new ToolError(`No run ${id}`);
@@ -182,56 +242,61 @@ export async function callTool(deps, chatId, name, rawArgs) {
   }
   if (name === "propose_stop_runners") {
     const byId = new Map((await deps.runners()).runners.map((r) => [r.id, r]));
-    const runners = args.runner_ids.map((id) => {
+    const runners = (args.lists.runner_ids ?? []).map((id) => {
       const r = byId.get(id);
       if (!r) throw new ToolError(`No runner ${id} is running now. Call list_runners again.`);
       if (r.guard) throw new ToolError(`${r.label} can not be stopped from a chat: ${r.guard === "portal" ? "it is this portal" : "agents are working in it. The owner can stop that run"}.`);
       return r;
     });
-    const action = { id: deps.newId(), type: "stop_runners", runners, status: "waiting" };
+    const action: ChatAction = { id: deps.newId(), type: "stop_runners", runners, status: "waiting" };
     await deps.store.update(chatId, (c) => void (c.action = action));
     // The list comes from the system, not from the lead, so the card can not
     // name one thing and stop another.
-    await deps.store.add(chatId, { role: "action", actionId: action.id, text: args.reason, runners });
+    await deps.store.add(chatId, { role: "action", actionId: action.id, text: need("reason"), runners });
     return "The card is on the owner's screen. Nothing has stopped yet. End your turn now and wait for their answer.";
   }
-  if (name === "list_issues") return JSON.stringify((await deps.issues(args.query ?? "")).slice(0, 40));
+  if (name === "list_issues") return JSON.stringify((await deps.issues(args.text.query ?? "")).slice(0, 40));
   if (name === "start_feature_chat") {
-    const opened = await deps.openChat({ title: args.title.slice(0, 160), text: args.summary });
+    const opened = await deps.openChat({ title: need("title").slice(0, 160), text: need("summary") });
     await deps.store.add(chatId, { role: "link", chatId: opened.id, text: opened.title });
     return "Opened. The owner sees a link to it here.";
   }
-  if (!chat.runId) throw new ToolError("No agents have started for this feature yet");
+  const runId = chat.runId;
+  if (!runId) throw new ToolError("No agents have started for this feature yet");
   if (name === "note_to_agents") {
+    const note = need("text");
     // Cut short it would lose words nobody knows are missing.
-    if (args.text.length > NOTE_MAX) throw new ToolError(`Keep the note under ${NOTE_MAX} characters`);
-    await deps.runs.note(chat.runId, args.text);
+    if (note.length > NOTE_MAX) throw new ToolError(`Keep the note under ${NOTE_MAX} characters`);
+    await deps.runs.note(runId, note);
     return "Noted. The next step that starts reads it.";
   }
   if (name === "request_changes") {
-    const run = await deps.runs.get(chat.runId);
+    const run = await deps.runs.get(runId);
     // Stopped by the owner: only their word starts it again.
-    if (run?.status === "stopped" && chat.leadStopped !== run.startedAt && !(chat.spokeAt > run.finishedAt)) {
+    const spokeSince = Boolean(chat.spokeAt && run?.finishedAt && chat.spokeAt > run.finishedAt);
+    if (run?.status === "stopped" && chat.leadStopped !== run.startedAt && !spokeSince) {
       throw new ToolError("The owner stopped these agents. Ask them before starting again.");
     }
-    const next = await countOwnAttempt(deps.store, chatId, () => deps.runs.continue(chat.runId, args.text, args.steps));
-    const labels = (skipped) => (next.phases ?? []).filter((p) => p.agent && (p.status === "skipped") === skipped).map((p) => p.label).join(", ") || "none";
+    const next = await countOwnAttempt(deps.store, chatId, () => deps.runs.continue(runId, need("text"), args.lists.steps ?? []));
+    const labels = (skipped: boolean) => (next.phases ?? []).filter((p) => p.agent && (p.status === "skipped") === skipped).map((p) => p.label).join(", ") || "none";
     return `A new attempt started. Steps: ${labels(false)}. Left out: ${labels(true)}. Tell the owner where it starts. You will be told when it ends.`;
   }
-  const run = await deps.runs.get(chat.runId);
-  await deps.runs.stop(chat.runId);
+  const run = await deps.runs.get(runId);
+  await deps.runs.stop(runId);
   await deps.store.update(chatId, (c) => void (c.leadStopped = run?.startedAt));
   return "Stopping.";
 }
 
 // One JSON-RPC message in, the answer out (null for a notification).
-export async function handleRpc(deps, chatId, msg) {
-  if (!msg || typeof msg.method !== "string") return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid request" } };
+export async function handleRpc(deps: ToolDeps, chatId: string, raw: unknown) {
+  const msg = isRecord(raw) ? raw : {};
+  if (typeof msg.method !== "string") return { jsonrpc: "2.0", id: msg.id ?? null, error: { code: -32600, message: "Invalid request" } };
   if (msg.id === undefined) return null;
-  const ok = (result) => ({ jsonrpc: "2.0", id: msg.id, result });
+  const params = isRecord(msg.params) ? msg.params : {};
+  const ok = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id, result });
   if (msg.method === "initialize") {
     return ok({
-      protocolVersion: msg.params?.protocolVersion ?? "2025-06-18",
+      protocolVersion: params.protocolVersion ?? "2025-06-18",
       capabilities: { tools: {} },
       serverInfo: { name: "crewlead", version: "1" },
     });
@@ -243,10 +308,10 @@ export async function handleRpc(deps, chatId, msg) {
   }
   if (msg.method === "tools/call") {
     try {
-      return ok({ content: [{ type: "text", text: await callTool(deps, chatId, msg.params?.name, msg.params?.arguments) }] });
+      return ok({ content: [{ type: "text", text: await callTool(deps, chatId, params.name, params.arguments) }] });
     } catch (err) {
       // Refusals ("agents busy") go to the lead as text, so it can say so.
-      return ok({ content: [{ type: "text", text: String(err?.message ?? err) }], isError: true });
+      return ok({ content: [{ type: "text", text: errorText(err) }], isError: true });
     }
   }
   return { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } };

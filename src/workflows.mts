@@ -5,7 +5,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { workflowProblem } from "../public/workflow-rules.js";
 import { MODEL_IDS } from "./models.mts";
-import { errorCode, isRecord, isWorkflowFile } from "./lib/guards.mts";
+import { errorCode, isRecord, isWorkflow, isWorkflowFile } from "./lib/guards.mts";
 import type { StepKind, Workflow, WorkflowFile, WorkflowStep } from "./types.mts";
 
 const OPUS = "claude-opus-5-6";
@@ -103,21 +103,22 @@ export class WorkflowStore {
     };
     const problem = workflowProblem(draft, MODEL_IDS);
     if (problem) throw new WorkflowError(400, "bad_workflow", problem);
-    // workflowProblem passed every field of the draft; this states it for the compiler.
-    const w = draft as Omit<Workflow, "id"> & { id: string | null };
+    // A new workflow gets its id below. workflowProblem passed the rest, and
+    // this check says so to the compiler without taking its word for it.
+    const w = { ...draft, id: id ?? "" };
+    if (!isWorkflow(w)) throw new WorkflowError(400, "bad_workflow", "Unknown step.");
     return this.change((data) => {
-      if (data.workflows.some((o) => o.id !== w.id && o.name.toLowerCase() === w.name.toLowerCase())) {
+      if (data.workflows.some((o) => o.id !== id && o.name.toLowerCase() === w.name.toLowerCase())) {
         throw new WorkflowError(409, "name_taken", `There is already a workflow called ${w.name}.`);
       }
-      if (w.id) {
-        const at = data.workflows.findIndex((o) => o.id === w.id);
+      if (id) {
+        const at = data.workflows.findIndex((o) => o.id === id);
         if (at < 0) throw new WorkflowError(404, "workflow_not_found", "This workflow was deleted on another device.");
         if ((data.workflows[at]?.rev ?? 0) !== (w.rev ?? 1) - 1) {
           throw new WorkflowError(409, "workflow_changed", "This workflow was changed on another device. Save again to replace that version, or undo to see it.");
         }
-        const saved: Workflow = { ...w, id: w.id };
-        data.workflows[at] = saved;
-        return saved;
+        data.workflows[at] = w;
+        return w;
       }
       if (data.workflows.length >= MAX_WORKFLOWS) throw new WorkflowError(409, "too_many", `There can be ${MAX_WORKFLOWS} workflows. Delete one first.`);
       const created: Workflow = { ...w, id: `w-${randomBytes(6).toString("hex")}` };

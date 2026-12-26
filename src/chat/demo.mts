@@ -1,10 +1,12 @@
 // The lead in demo mode: a script, no Claude and no agents.
 
-import { callTool } from "./tools.mts";
+import type { TurnInput } from "./engine.mts";
+import { callTool, type runSummary, type ToolDeps } from "./tools.mts";
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function demoLead(deps, { chat, prompt, turn }) {
+export async function demoLead(deps: ToolDeps, { chat, prompt, turn }: TurnInput): Promise<string> {
+  const lastLine = prompt.split("\n").at(-1) ?? "";
   turn.doing = "Reading web/shelf.tsx";
   await wait(1200);
   if (chat.kind === "general" && /runner/i.test(prompt)) {
@@ -15,10 +17,11 @@ export async function demoLead(deps, { chat, prompt, turn }) {
   }
   if (chat.kind === "general") return "This is the demo, so I only have one answer. On a real project I can explain the code, tell you how runs are going, or open a feature chat.";
   if (chat.runId && !chat.plan) {
-    const run = JSON.parse(await callTool(deps, chat.id, "run_status", {}));
+    // Our own tool's answer from the line before, so its shape is known.
+    const run = JSON.parse(await callTool(deps, chat.id, "run_status", {})) as ReturnType<typeof runSummary>;
     if (run.status !== "running") return `The agents are ${run.status}. The Report tab has what they built. Tell me what should be different and I start another attempt.`;
-    if (/\?/.test(prompt.split("\n").at(-1))) return `Going well. They are on **${run.steps.find((s) => s.status === "running")?.step ?? "the first step"}** now, and nothing needs you.`;
-    await callTool(deps, chat.id, "note_to_agents", { text: prompt.split("\n").at(-1) });
+    if (/\?/.test(lastLine)) return `Going well. They are on **${run.steps.find((s) => s.status === "running")?.step ?? "the first step"}** now, and nothing needs you.`;
+    await callTool(deps, chat.id, "note_to_agents", { text: lastLine });
     return "Passed on. The next step that starts reads it, not the one working now.";
   }
   if (chat.plan?.status === "approved") return "The agents are on it. I will tell you when they finish or get stuck.";

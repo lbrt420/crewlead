@@ -328,7 +328,8 @@ export type StopOutcome = "stopped" | "gone" | "still_running" | "portal" | "age
 /** One program the owner started on this computer, as the Runners page shows it. */
 export interface Runner {
   id: string;
-  guard: RunnerGuard;
+  // Why a chat may not stop it. The demo's sample runners have none.
+  guard?: RunnerGuard;
   kind: string;
   label: string;
   detail: string;

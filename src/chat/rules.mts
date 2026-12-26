@@ -5,24 +5,26 @@
 import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { errorCode } from "../lib/guards.mts";
 
 const claudeHome = () => process.env.CLAUDE_CONFIG_DIR ?? path.join(homedir(), ".claude");
 
 // A missing file is normal; an unreadable one must not pass as "no rules".
-const orNull = (err) => {
-  if (err.code === "ENOENT") return null;
+const orNull = (err: unknown): null => {
+  if (errorCode(err) === "ENOENT") return null;
   throw err;
 };
 
-export async function ownerRules(repo, home = claudeHome()) {
+export async function ownerRules(repo: string, home: string = claudeHome()): Promise<string> {
   const root = await realpath(repo);
-  const seen = new Set();
-  const parts = [];
-  for (const [title, file, inside] of [
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  const sources: [title: string, file: string, inside: string | null][] = [
     ["The owner's rules for every project", path.join(home, "CLAUDE.md"), null],
     ["This project's CLAUDE.md", path.join(root, "CLAUDE.md"), root],
     ["This project's AGENTS.md", path.join(root, "AGENTS.md"), root],
-  ]) {
+  ];
+  for (const [title, file, inside] of sources) {
     const real = await realpath(file).catch(orNull);
     // Often one of the two is a link to the other.
     if (!real || seen.has(real)) continue;

@@ -153,7 +153,7 @@ export function parseRunRecord(text: string): RunRecord | null {
 export const isRunner = (v: unknown): v is Runner =>
   isRecord(v) &&
   isString(v.id) &&
-  orNull(v.guard, oneOf(["portal", "agents"])) &&
+  optNull(v.guard, oneOf(["portal", "agents"])) &&
   isString(v.kind) &&
   isString(v.label) &&
   isString(v.detail) &&
@@ -166,12 +166,13 @@ export const isRunner = (v: unknown): v is Runner =>
 // ---------- chats ----------
 
 export const SCOPES = ["backend", "web", "app", "full stack"] as const;
+export const isScope = oneOf(SCOPES);
 
 const isPlan = (v: unknown): v is Plan =>
   isRecord(v) &&
   isString(v.id) &&
   isString(v.title) &&
-  oneOf(SCOPES)(v.scope) &&
+  isScope(v.scope) &&
   isString(v.summary) &&
   isString(v.brief) &&
   orNull(v.issueId, isString) &&
