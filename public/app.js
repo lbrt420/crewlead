@@ -559,6 +559,16 @@ function pullUrl(run) {
   return run.prUrl ?? [...run.history].reverse().find((h) => h.prUrl)?.prUrl ?? null;
 }
 
+function pullLink(url, focusKey, label = "Pull request") {
+  return h(
+    "a",
+    { class: "row-link", href: url, target: "_blank", rel: "noopener noreferrer", dataset: { focusKey } },
+    label,
+    h("span", { class: "sr-only" }, " (new tab)"),
+    icon("external"),
+  );
+}
+
 const reviewBot = () => state.project?.reviewBot ?? "the review bot";
 const baseBranch = () => state.project?.baseBranch ?? "the base branch";
 const mergeWord = (status) =>
@@ -897,6 +907,8 @@ function renderStep(run, phase, activeLogKey) {
     h(
       "span",
       { class: "step-side" },
+      // The step card of this phase is a plain div, so a link may sit in it.
+      phase.key === "pr" && phase.status === "done" && pullUrl(run) ? pullLink(pullUrl(run), "step-pr-link", "Open on GitHub") : null,
       phaseTiming(phase),
       h("span", { class: "step-glyph" }, stepGlyph(phase.status)),
       h("span", { class: "sr-only" }, PHASE_STATUS_LABEL[phase.status]),
@@ -1367,20 +1379,7 @@ function renderRunsView() {
           status: run.status,
           statusLabel: RUN_STATUS_LABEL[run.status],
           onSelect: () => openRun(run.id, null),
-          trailing: run.prUrl
-            ? h(
-                "a",
-                {
-                  class: "row-link",
-                  href: run.prUrl,
-                  target: "_blank",
-                  rel: "noopener noreferrer",
-                  dataset: { focusKey: `run-pr:${run.id}` },
-                },
-                "Pull request",
-                icon("external"),
-              )
-            : null,
+          trailing: run.prUrl ? pullLink(run.prUrl, `run-pr:${run.id}`) : null,
         }),
       ),
     );
