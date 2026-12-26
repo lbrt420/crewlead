@@ -72,6 +72,10 @@ Coding agents run commands. An agent that reads a poisoned issue, web page or pa
 - It never trusts a git folder an agent wrote. Every git call on agent data ignores hooks, filters and config from the clone.
 - It never pushes by itself when a branch touches CI, build files, lockfiles, scripts, tool config or agent instructions (`CLAUDE.md`, `.mcp.json`). If the base branch can not be checked, nothing is pushed.
 
+  When that happens the push waits for you, and the run says which files are the reason:
+
+  ![A pull request held back because the branch changed CLAUDE.md and a lockfile](docs/screenshots/held-back.png)
+
 **The dashboard**
 
 - Listens on 127.0.0.1 only.
