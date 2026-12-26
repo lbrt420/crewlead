@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { branchFor, branchRe, checkConfig, extraSandboxKeys, issueIdRe, parseEnv } from "../src/config.mjs";
-import { prNumberOf } from "../src/server/review.mjs";
+import { branchFor, branchRe, checkConfig, extraSandboxKeys, issueIdRe, parseEnv } from "../src/config.mts";
+import { prNumberOf } from "../src/server/review.mts";
 
 const good = { name: "X", repo: "/tmp/x", baseBranch: "main", issuePrefix: "ABC", github: "me/x" };
 

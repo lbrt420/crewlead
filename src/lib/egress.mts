@@ -11,7 +11,7 @@ import { readdirSync, rmSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { config, dataDir, sandboxEnv, toolDir } from "../config.mjs";
+import { config, dataDir, sandboxEnv, toolDir } from "../config.mts";
 import { INSTANCE_LABEL, RUN_LABEL, roleLabel, runName } from "./labels.mts";
 
 const exec = promisify(execFile);

@@ -15,7 +15,7 @@ import { lstat, mkdir, open, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { hostEnv } from "./host-env.mts";
 import { INSTANCE_LABEL, RUN_LABEL, roleLabel, runName } from "./labels.mts";
-import { isRefName, isSha, safeGitArgs, safeGitEnv } from "./safe-git.mjs";
+import { isRefName, isSha, safeGitArgs, safeGitEnv } from "./safe-git.mts";
 
 export { RUN_LABEL };
 export const ROLE_LABEL = roleLabel("app-build");

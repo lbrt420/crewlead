@@ -4,7 +4,7 @@
 //   npm run demo   (sample data, starts nothing)
 //
 // Binds to 127.0.0.1 only. Everything but the app shell needs a paired
-// browser (see auth.mjs): logs can quote code and issue text, and every
+// browser (see auth.mts): logs can quote code and issue text, and every
 // button here spends money or writes to the repo.
 // Env: LINEAR_API_KEY (issue picker), ALLOWED_LOGINS (the only Tailscale
 // logins a paired browser may come in as, comma separated), MAX_AGENTS (only
@@ -13,27 +13,27 @@
 import { createServer } from "node:http";
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { prNumberOf, reviewRequest, ReviewError, tryMerge } from "./review.mjs";
-import { continueRun, createLinearIssue, effectiveRun, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mjs";
-import { baseRef, branchFor, config, configDir, configText, dataDir, demo, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mjs";
-import { leadCheckout } from "../chat/checkout.mjs";
-import { demoLead } from "../chat/demo.mjs";
-import { demoChanges } from "./demo-changes.mjs";
-import { ChangesError, RunChanges } from "./changes.mjs";
-import { LeadEngine } from "../chat/engine.mjs";
-import { ChatError, ChatService } from "../chat/service.mjs";
-import { ChatStore } from "../chat/store.mjs";
-import { handleRpc } from "../chat/tools.mjs";
+import { prNumberOf, reviewRequest, ReviewError, tryMerge } from "./review.mts";
+import { continueRun, createLinearIssue, effectiveRun, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mts";
+import { baseRef, branchFor, config, configDir, configText, dataDir, demo, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mts";
+import { leadCheckout } from "../chat/checkout.mts";
+import { demoLead } from "../chat/demo.mts";
+import { demoChanges } from "./demo-changes.mts";
+import { ChangesError, RunChanges } from "./changes.mts";
+import { LeadEngine } from "../chat/engine.mts";
+import { ChatError, ChatService } from "../chat/service.mts";
+import { ChatStore } from "../chat/store.mts";
+import { handleRpc } from "../chat/tools.mts";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { MODELS } from "../models.mjs";
-import { WorkflowError, WorkflowStore } from "../workflows.mjs";
-import { PrError, pushAndOpenPr } from "../pr.mjs";
-import { MAX_AGENTS_LIMIT, readSettings, writeSettings } from "../settings.mjs";
-import { alertFor, ensurePushKeys, isPushEndpoint, publicKey, PushStore, sendEmptyPush } from "./push.mjs";
-import { failureBudget, hostAllowed, isHttps, isProxied, OwnerAuth, rateLimiter, sameOrigin } from "./auth.mjs";
-import { pairingLinks } from "./pair.mjs";
-import { listRunners, stopRunners } from "./runners.mjs";
+import { MODELS } from "../models.mts";
+import { WorkflowError, WorkflowStore } from "../workflows.mts";
+import { PrError, pushAndOpenPr } from "../pr.mts";
+import { MAX_AGENTS_LIMIT, readSettings, writeSettings } from "../settings.mts";
+import { alertFor, ensurePushKeys, isPushEndpoint, publicKey, PushStore, sendEmptyPush } from "./push.mts";
+import { failureBudget, hostAllowed, isHttps, isProxied, OwnerAuth, rateLimiter, sameOrigin } from "./auth.mts";
+import { pairingLinks } from "./pair.mts";
+import { listRunners, stopRunners } from "./runners.mts";
 import { randomUUID } from "node:crypto";
 
 const runsDir = path.join(dataDir, "runs");

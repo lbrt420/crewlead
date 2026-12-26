@@ -1,7 +1,7 @@
 // Every Docker object a run makes carries these, so a cleanup can tell what is
 // crewlead's, and whose run it was, without guessing from names.
 import { createHash } from "node:crypto";
-import { dataDir } from "../config.mjs";
+import { dataDir } from "../config.mts";
 
 export const RUN_LABEL = "crewlead.run";
 // Two crewleads can share one Docker (a second project, a test setup). Each

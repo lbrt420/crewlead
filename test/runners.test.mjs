@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { checkoutOf, describe, groupRunners, listeningPorts, identify, listRunners, stopRunners } from "../src/server/runners.mjs";
+import { checkoutOf, describe, groupRunners, listeningPorts, identify, listRunners, stopRunners } from "../src/server/runners.mts";
 
 const label = (...argv) => describe(argv)?.label ?? null;
 
@@ -131,7 +131,7 @@ test("agents at work are guarded in every phase of a run, and so is their phone"
   const phone = { pid: 9, ppid: 1, ticks: "9", argv: ["/sdk/qemu-system-x86_64", "-avd", "agent_phone"] };
   const own = { pid: 8, ppid: 1, ticks: "8", argv: ["/sdk/qemu-system-x86_64", "-avd", "Medium_Phone"] };
   const guards = (...procs) => Object.fromEntries(identify(procs, { agentAvd: "agent_phone", self: 7 }).map((r) => [r.id, r.guard]));
-  const portal = { pid: 7, ppid: 6, ticks: "7", argv: ["node", "src/server/server.mjs"] };
+  const portal = { pid: 7, ppid: 6, ticks: "7", argv: ["node", "src/server/server.mts"] };
   const npmStart = { pid: 6, ppid: 1, ticks: "6", argv: ["npm start"] };
   assert.deepEqual(guards(phone, own, npmStart, portal), { "9-9": null, "8-8": null, "6-6": "portal" });
   // Only npm is up yet: the run has no pid on record.

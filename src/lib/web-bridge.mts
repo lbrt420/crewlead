@@ -13,7 +13,7 @@ import { mkdir } from "node:fs/promises";
 import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from "node:http";
 import { connect } from "node:net";
 import path from "node:path";
-import { config, hostPath } from "../config.mjs";
+import { config, hostPath } from "../config.mts";
 import { hostEnv } from "./host-env.mts";
 
 const CHROME = config.web?.chrome ?? "/usr/bin/google-chrome";

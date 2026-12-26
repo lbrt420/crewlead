@@ -9,9 +9,9 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "start": "node src/server/server.mjs",
-    "demo": "CREWLEAD_DEMO=1 node src/server/server.mjs",
-    "pair": "node src/server/pair.mjs",
+    "start": "node src/server/server.mts",
+    "demo": "CREWLEAD_DEMO=1 node src/server/server.mts",
+    "pair": "node src/server/pair.mts",
     "agent": "tsx src/main.mts",
     "image": "docker build --build-arg AGENT_UID=$(id -u) --build-arg AGENT_GID=$(id -g) -t crewlead:local .",
     "image:app-build": "docker build -t crewlead-app-build:local docker/app-build",

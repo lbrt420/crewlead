@@ -6,7 +6,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { config, configDir, demo } from "../config.mjs";
+import { config, configDir, demo } from "../config.mts";
 
 const b64url = (buf) => Buffer.from(buf).toString("base64url");
 

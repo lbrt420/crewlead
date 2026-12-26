@@ -5,14 +5,14 @@ import { request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
-import { COOKIE_NAME, failureBudget, hostAllowed, isHttps, isProxied, OwnerAuth, rateLimiter, resetOwner, sameOrigin, SECRET_FILE, SESSIONS_FILE } from "../src/server/auth.mjs";
-import { VapidKeys } from "../src/server/push.mjs";
+import { COOKIE_NAME, failureBudget, hostAllowed, isHttps, isProxied, OwnerAuth, rateLimiter, resetOwner, sameOrigin, SECRET_FILE, SESSIONS_FILE } from "../src/server/auth.mts";
+import { VapidKeys } from "../src/server/push.mts";
 
 const toolDir = path.resolve(import.meta.dirname, "..");
 const req = (headers = {}) => ({ headers });
 const cookieOf = (value) => `${COOKIE_NAME}=${value}`;
 
-// ---------- auth.mjs on its own ----------
+// ---------- auth.mts on its own ----------
 
 test("the owner secret is made once, readable by the owner only, and reused", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "crewlead-auth-"));
@@ -239,7 +239,7 @@ const origin = () => ({ origin: `http://127.0.0.1:${port}` });
 const json = { "content-type": "application/json" };
 
 before(async () => {
-  child = spawn(process.execPath, [path.join(toolDir, "src", "server", "server.mjs")], {
+  child = spawn(process.execPath, [path.join(toolDir, "src", "server", "server.mts")], {
     env: { ...process.env, CREWLEAD_DEMO: "1", PORT: "0", ALLOWED_LOGINS: LOGIN },
     stdio: ["ignore", "pipe", "pipe"],
   });

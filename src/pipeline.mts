@@ -2,7 +2,7 @@
 // dashboard launcher so a queued run and a running run look the same.
 
 import { namedSteps } from "../public/workflow-rules.js";
-import { findModel } from "./models.mjs";
+import { findModel } from "./models.mts";
 
 // An earlier attempt left code that works enough to build on. A blocked or
 // stopped first attempt left nothing.

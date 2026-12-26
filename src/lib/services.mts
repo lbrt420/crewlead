@@ -5,7 +5,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { promisify } from "node:util";
-import { config } from "../config.mjs";
+import { config } from "../config.mts";
 import { INSTANCE_LABEL, RUN_LABEL, roleLabel, runName } from "./labels.mts";
 
 const exec = promisify(execFile);

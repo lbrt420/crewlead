@@ -44,7 +44,7 @@ const STOP_TIMEOUT_MS = 8000;
 // Another device may flip the setting, so it is read again now and then.
 const SETTINGS_POLL_MS = 30_000;
 // A failed auto PR only leaves its message on the phase, so the refusal for
-// CI and build files is recognised by how pr.mjs words it.
+// CI and build files is recognised by how pr.mts words it.
 const SENSITIVE_SUMMARY = /^The branch changes files that run in CI or build tooling/;
 // How long a just started run may take to show up in /api/runs before the
 // selection stops waiting for it.

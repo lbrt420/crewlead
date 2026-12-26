@@ -4,9 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { namedSteps, orderProblem, roundsOf } from "../public/workflow-rules.js";
-import { runFlow } from "../src/flow.mjs";
-import { initialPhases, openOf, stepsToSkip, wasBuilt } from "../src/pipeline.mjs";
-import { FULL_FEATURE, WorkflowStore } from "../src/workflows.mjs";
+import { runFlow } from "../src/flow.mts";
+import { initialPhases, openOf, stepsToSkip, wasBuilt } from "../src/pipeline.mts";
+import { FULL_FEATURE, WorkflowStore } from "../src/workflows.mts";
 
 const M = "claude-opus-5-6";
 const st = (kind, extra) => ({ kind, model: M, instructions: "", ...(kind === "custom" ? { label: "Docs", instructions: "x" } : {}), ...extra });

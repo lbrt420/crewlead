@@ -4,7 +4,7 @@
 // the prompt: no tool starts a first run.
 
 import { stepsLine } from "../../public/workflow-rules.js";
-import { countOwnAttempt } from "./service.mjs";
+import { countOwnAttempt } from "./service.mts";
 
 export class ToolError extends Error {}
 

@@ -5,10 +5,10 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { dataDir } from "./config.mjs";
+import { dataDir } from "./config.mts";
 import { roundsOf } from "../public/workflow-rules.js";
-import { initialPhases } from "./pipeline.mjs";
-import { safeGit } from "./lib/safe-git.mjs";
+import { initialPhases } from "./pipeline.mts";
+import { safeGit } from "./lib/safe-git.mts";
 
 // "setup", "pr", or the key of a workflow step ("plan", "review-2", ...).
 export type PhaseKey = string;
@@ -295,5 +295,5 @@ export class RunState {
 }
 
 // These read commits an agent wrote, so the owner's git settings must not
-// start a program over them (see lib/safe-git.mjs).
+// start a program over them (see lib/safe-git.mts).
 const gitOut = (repoRoot: string, args: string[]): Promise<string> => safeGit(repoRoot, args).catch(() => "");

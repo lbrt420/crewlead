@@ -7,9 +7,9 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { branchRe, dataDir as configuredDataDir } from "../config.mjs";
-import { worktreeDirFor } from "../lib/run-clone.mjs";
-import { isRefName, isSha, safeGitArgs, safeGitEnv } from "../lib/safe-git.mjs";
+import { branchRe, dataDir as configuredDataDir } from "../config.mts";
+import { worktreeDirFor } from "../lib/run-clone.mts";
+import { isRefName, isSha, safeGitArgs, safeGitEnv } from "../lib/safe-git.mts";
 
 const execP = promisify(execFile);
 // Only git gets the scrubbed environment; docker keeps the server's own.

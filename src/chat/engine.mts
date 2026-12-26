@@ -1,12 +1,12 @@
 // Runs the lead: one `claude -p` process per turn, resuming the chat's
-// session. It can read the project's code and call the tools in tools.mjs,
+// session. It can read the project's code and call the tools in tools.mts,
 // and nothing else: no shell, no edits, no files outside the repo, no .env.
 
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { ownerRules } from "./rules.mjs";
+import { ownerRules } from "./rules.mts";
 
 const TURN_TIMEOUT_MS = 10 * 60_000;
 const MAX_TURNS_AT_ONCE = 2;

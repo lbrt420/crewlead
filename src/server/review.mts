@@ -5,7 +5,7 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { config } from "../config.mjs";
+import { config } from "../config.mts";
 
 const exec = promisify(execFile);
 const [OWNER, REPO] = config.github.split("/");

@@ -3,11 +3,11 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { LeadEngine } from "../src/chat/engine.mjs";
-import { ChatService } from "../src/chat/service.mjs";
-import { ChatStore } from "../src/chat/store.mjs";
-import { WorkflowStore } from "../src/workflows.mjs";
-import { callTool, handleRpc, toolsFor } from "../src/chat/tools.mjs";
+import { LeadEngine } from "../src/chat/engine.mts";
+import { ChatService } from "../src/chat/service.mts";
+import { ChatStore } from "../src/chat/store.mts";
+import { WorkflowStore } from "../src/workflows.mts";
+import { callTool, handleRpc, toolsFor } from "../src/chat/tools.mts";
 
 const PLAN = { title: "Sort", scope: "web", summary: "s", brief: "b" };
 

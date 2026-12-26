@@ -1,6 +1,6 @@
 // The lead in demo mode: a script, no Claude and no agents.
 
-import { callTool } from "./tools.mjs";
+import { callTool } from "./tools.mts";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 

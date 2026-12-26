@@ -14,7 +14,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { connect, createServer as createTcpServer, type Server as TcpServer } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
-import { config, dataDir, hostPath } from "../config.mjs";
+import { config, dataDir, hostPath } from "../config.mts";
 import { buildApk, removeBuildContainersSync, resolveBuildSettings } from "./app-build.mts";
 import { hostEnv } from "./host-env.mts";
 import { writeIntoAgentDir } from "./safe-write.mts";

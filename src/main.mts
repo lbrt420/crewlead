@@ -1,7 +1,7 @@
 // One issue per run, in one Docker sandbox on branch agent/<issue-id> from the
-// base branch, through the steps of its workflow (see flow.mjs), then the PR.
+// base branch, through the steps of its workflow (see flow.mts), then the PR.
 //
-// The sandbox works in a clone made for this run (see lib/run-clone.mjs), never
+// The sandbox works in a clone made for this run (see lib/run-clone.mts), never
 // in the owner's repo. The host fetches the agent branch out of it.
 //
 // Usage:
@@ -24,24 +24,24 @@ import * as sandcastle from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { namedSteps } from "../public/workflow-rules.js";
 import { RunState, type PhaseKey, type Workflow } from "./run-state.mts";
-import { BUILD_ALLOW_DEFAULT, baseRef, branchFor, config, configText, dataDir, hostPath, issueIdRe, sandboxEnv, toolDir } from "./config.mjs";
-import { runFlow } from "./flow.mjs";
-import { findModel } from "./models.mjs";
-import { scopeOf, wasBuilt } from "./pipeline.mjs";
-import { WorkflowStore } from "./workflows.mjs";
-import { pushAndOpenPr } from "./pr.mjs";
-import { readSettings } from "./settings.mjs";
+import { BUILD_ALLOW_DEFAULT, baseRef, branchFor, config, configText, dataDir, hostPath, issueIdRe, sandboxEnv, toolDir } from "./config.mts";
+import { runFlow } from "./flow.mts";
+import { findModel } from "./models.mts";
+import { scopeOf, wasBuilt } from "./pipeline.mts";
+import { WorkflowStore } from "./workflows.mts";
+import { pushAndOpenPr } from "./pr.mts";
+import { readSettings } from "./settings.mts";
 import { EventLog, Notes, notesBlock } from "./lib/events.mts";
 import { serviceNames, startServices, stopServicesSync, type RunServices } from "./lib/services.mts";
 import { startDeviceBridge, type DeviceBridge } from "./lib/device-bridge.mts";
 import { makeWalkthroughVideo } from "./lib/voiceover.mts";
-import { CloneError, createBranchDoor, createRunClone, dropLinkedPaths, fetchAgentBranch, fetchAgentBranchSync, removeRunClone, retireRunClone, sealRunClone } from "./lib/run-clone.mjs";
-import { safeGit } from "./lib/safe-git.mjs";
+import { CloneError, createBranchDoor, createRunClone, dropLinkedPaths, fetchAgentBranch, fetchAgentBranchSync, removeRunClone, retireRunClone, sealRunClone } from "./lib/run-clone.mts";
+import { safeGit } from "./lib/safe-git.mts";
 import { readFromAgentDir } from "./lib/safe-write.mts";
 import { buildEgressEnv, egressEnabled, startBuildEgress, startEgress, stopBuildEgressSync, stopEgressSync, withoutCredentials, type RunEgress } from "./lib/egress.mts";
 import { sandboxFilters, sandboxHardening } from "./lib/hardening.mts";
 import { createRunLimits, folderBytes, freeBytesAt, freeSpaceProblem, gigabytes, sandboxLayerBytes, startDiskWatch } from "./lib/limits.mts";
-import { sweepLeftovers } from "./server/launcher.mjs";
+import { sweepLeftovers } from "./server/launcher.mts";
 
 const exec = promisify(execFile);
 

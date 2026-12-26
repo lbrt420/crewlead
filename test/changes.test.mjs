@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { IN_SANDBOX, parseChanges, RunChanges } from "../src/server/changes.mjs";
+import { IN_SANDBOX, parseChanges, RunChanges } from "../src/server/changes.mts";
 
 test("counts, binary files, edit times and odd names are read right", () => {
   const files = parseChanges("3\t1\tsrc/a b.js\0-\t-\tlogo.png\x002\t0\t12\tx.js\x001700000000\tsrc/a b.js\x00");

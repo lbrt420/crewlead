@@ -2,7 +2,7 @@
 // lead when its run ends.
 
 import { randomUUID } from "node:crypto";
-import { ToolError } from "./tools.mjs";
+import { ToolError } from "./tools.mts";
 
 export class ChatError extends Error {
   constructor(status, code, message) {

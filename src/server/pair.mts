@@ -7,8 +7,8 @@
 // in the server's own start up log, never sent anywhere.
 
 import { fileURLToPath } from "node:url";
-import { config, configDir, demo } from "../config.mjs";
-import { OwnerAuth, resetOwner } from "./auth.mjs";
+import { config, configDir, demo } from "../config.mts";
+import { OwnerAuth, resetOwner } from "./auth.mts";
 
 export function pairingLinks(token, port, publicHost) {
   const links = [`http://127.0.0.1:${port}/pair?token=${token}`];

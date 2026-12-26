@@ -20,7 +20,7 @@ import {
   resolvePublic,
   secretMatches,
 } from "../gateway/gateway.mjs";
-import { EGRESS_DEFAULTS, checkConfig, egressProblems } from "../src/config.mjs";
+import { EGRESS_DEFAULTS, checkConfig, egressProblems } from "../src/config.mts";
 
 const SECRET = "s".repeat(64);
 const REAL = "real-credential-that-must-never-come-back";

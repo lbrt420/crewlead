@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { workflowProblem } from "../public/workflow-rules.js";
-import { MODEL_IDS } from "./models.mjs";
+import { MODEL_IDS } from "./models.mts";
 
 const OPUS = "claude-opus-5-6";
 const SONNET = "claude-sonnet-5-6";

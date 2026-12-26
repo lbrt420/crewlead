@@ -4,8 +4,8 @@ import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, sy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { cloneDirFor, createBranchDoor, createRunClone, dropLinkedPaths, sealRunClone, fetchAgentBranch, fetchAgentBranchSync, removeRunClone, retireRunClone, sweepClones, worktreeDirFor } from "../src/lib/run-clone.mjs";
-import { isSha } from "../src/lib/safe-git.mjs";
+import { cloneDirFor, createBranchDoor, createRunClone, dropLinkedPaths, sealRunClone, fetchAgentBranch, fetchAgentBranchSync, removeRunClone, retireRunClone, sweepClones, worktreeDirFor } from "../src/lib/run-clone.mts";
+import { isSha } from "../src/lib/safe-git.mts";
 
 const ID = "DEMO-1";
 const BRANCH = "agent/demo-1";

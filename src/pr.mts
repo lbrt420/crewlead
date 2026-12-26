@@ -4,8 +4,8 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { branchRe, config } from "./config.mjs";
-import { gitReason, isSha, safeGit } from "./lib/safe-git.mjs";
+import { branchRe, config } from "./config.mts";
+import { gitReason, isSha, safeGit } from "./lib/safe-git.mts";
 
 const exec = promisify(execFile);
 const BASE = config.baseBranch;

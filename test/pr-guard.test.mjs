@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { guardDiffArgs, isSensitivePath, parseRawDiff, pushAndOpenPr, pushArgs, riskyChanges } from "../src/pr.mjs";
+import { guardDiffArgs, isSensitivePath, parseRawDiff, pushAndOpenPr, pushArgs, riskyChanges } from "../src/pr.mts";
 
 const BRANCH = "agent/demo-1";
 const who = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };

@@ -3,8 +3,8 @@ import { chmod, mkdir, mkdtemp, readdir, symlink, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { LeadEngine } from "../src/chat/engine.mjs";
-import { ownerRules } from "../src/chat/rules.mjs";
+import { LeadEngine } from "../src/chat/engine.mts";
+import { ownerRules } from "../src/chat/rules.mts";
 
 async function folders() {
   const base = await mkdtemp(path.join(tmpdir(), "crewlead-rules-"));

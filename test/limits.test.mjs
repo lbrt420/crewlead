@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LIMIT_DEFAULTS, checkConfig, limitProblems } from "../src/config.mjs";
+import { LIMIT_DEFAULTS, checkConfig, limitProblems } from "../src/config.mts";
 import { LimitError, createRunLimits, diskVerdict, folderBytes, freeSpaceProblem, gigabytes, sandboxLayerBytes, startDiskWatch } from "../src/lib/limits.mts";
 
 function fakeTimers() {

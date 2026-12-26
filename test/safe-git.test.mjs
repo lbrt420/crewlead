@@ -4,7 +4,7 @@ import { access, appendFile, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { FETCH_FLAGS, gitFileUrl, gitReason, isRefName, isSha, safeGit, safeGitArgs, safeGitEnv, safeGitSync } from "../src/lib/safe-git.mjs";
+import { FETCH_FLAGS, gitFileUrl, gitReason, isRefName, isSha, safeGit, safeGitArgs, safeGitEnv, safeGitSync } from "../src/lib/safe-git.mts";
 
 const pairs = (args) => {
   const out = new Map();

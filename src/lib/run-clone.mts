@@ -6,13 +6,13 @@
 //
 // Once a sandbox has run, everything in the clone is agent written. The host
 // never runs git inside it after that point: it only fetches from it by URL,
-// which makes git read it through upload-pack with the flags in safe-git.mjs.
+// which makes git read it through upload-pack with the flags in safe-git.mts.
 
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { branchFor, branchRe, issueIdRe } from "../config.mjs";
-import { FETCH_FLAGS, gitFileUrl, gitReason, isRefName, isSha, safeGit, safeGitSync } from "./safe-git.mjs";
+import { branchFor, branchRe, issueIdRe } from "../config.mts";
+import { FETCH_FLAGS, gitFileUrl, gitReason, isRefName, isSha, safeGit, safeGitSync } from "./safe-git.mts";
 
 export class CloneError extends Error {
   /** @param {string} code @param {string} message */
