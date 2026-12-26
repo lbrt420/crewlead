@@ -8,6 +8,8 @@ crewlead is self hosted and open source. Your code stays on your machine. There 
 
 Built on [Sandcastle](https://github.com/mattpocock/sandcastle) by Matt Pocock, which runs the agents in their Docker sandboxes.
 
+![A run in crewlead: the steps on the left, the agent's changes on the right](docs/screenshots/run.png)
+
 > Early work. Expect changes, and read [Security](#security) before you point it at a repo you care about.
 
 ## What you get
@@ -17,6 +19,18 @@ Built on [Sandcastle](https://github.com/mattpocock/sandcastle) by Matt Pocock, 
 - **A real try out.** The walkthrough step starts your app in the sandbox and clicks through it in a browser. You get screenshots and a short video in the report.
 - **You decide what ships.** Nothing is pushed without a passing walkthrough, and changes to CI, build files, lockfiles or agent instructions always need a second yes from you.
 - **A dashboard for your phone.** See runs, read reports and answer the lead from anywhere on your own private network.
+
+## Screenshots
+
+All from the demo (`npm run demo`), which uses invented data.
+
+**Runs.** One run per issue: running, ready for a pull request, or waiting for you.
+
+![The list of runs with their state](docs/screenshots/runs.png)
+
+**Agents.** Who works on what right now, and which model each step uses.
+
+![The agents of one run: planner, implementer, reviewer, walker](docs/screenshots/agents.png)
 
 ## How it works
 
