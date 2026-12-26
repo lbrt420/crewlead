@@ -9,6 +9,8 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import { errorCode, isBoolean, isNumber, isRecord, isString, isStringList } from "./lib/guards.mts";
+import type { Config, CredentialKind, EgressConfig, LimitsConfig, PhoneConfig } from "./types.mts";
 
 export const toolDir = path.resolve(import.meta.dirname, "..");
 export const demo = Boolean(process.env.CREWLEAD_DEMO);
@@ -16,12 +18,10 @@ export const configDir = demo
   ? path.join(toolDir, "demo")
   : path.resolve(process.env.CREWLEAD_HOME ?? path.join(homedir(), ".config", "crewlead"));
 
-const expand = (p) => (p.startsWith("~/") ? path.join(homedir(), p.slice(2)) : p);
+const expand = (p: string): string => (p.startsWith("~/") ? path.join(homedir(), p.slice(2)) : p);
 
-/** @param {string} text @returns {Record<string, string>} */
-export function parseEnv(text) {
-  /** @type {Record<string, string>} */
-  const out = {};
+export function parseEnv(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
   for (const line of text.split("\n")) {
     const m = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
     if (m) out[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
@@ -29,18 +29,18 @@ export function parseEnv(text) {
   return out;
 }
 
-function readText(name) {
+function readText(name: string): string {
   try {
     return readFileSync(path.join(configDir, name), "utf8");
   } catch (err) {
-    if (err.code === "ENOENT") return "";
+    if (errorCode(err) === "ENOENT") return "";
     throw err;
   }
 }
 
 // What a sandbox may reach (see docs/egress.md). Everything goes through the
 // run's gateway; a host that is not listed here is refused.
-export const EGRESS_DEFAULTS = {
+export const EGRESS_DEFAULTS: EgressConfig = {
   enabled: true,
   // Enough to install packages for a Node or a Dart and Flutter project.
   allow: ["registry.npmjs.org", "pub.dev"],
@@ -52,7 +52,7 @@ export const EGRESS_DEFAULTS = {
 };
 
 // Limits one run may not pass (see lib/limits.mts). The host enforces them.
-export const LIMIT_DEFAULTS = {
+export const LIMIT_DEFAULTS: LimitsConfig = {
   // Wall clock for one step, and for the whole run.
   stepMinutes: 60,
   runMinutes: 240,
@@ -87,84 +87,169 @@ export const BUILD_ALLOW_DEFAULT = [
 const HOST_LABEL = /[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/.source;
 // An exact host, or "*.suffix". A bare "*" or an address would open far more than a name.
 const HOST_RULE = new RegExp(`^(\\*\\.)?${HOST_LABEL}(\\.${HOST_LABEL})+$`);
-/** @param {unknown} list */
-export const isHostList = (list) => Array.isArray(list) && list.every((h) => typeof h === "string" && HOST_RULE.test(h) && !/^[\d.]+$/.test(h));
+export const isHostList = (list: unknown): list is string[] => Array.isArray(list) && list.every((h) => typeof h === "string" && HOST_RULE.test(h) && !/^[\d.]+$/.test(h));
 
-/** @param {any} sandbox the raw "sandbox" of config.json @returns {string[]} */
-export function limitProblems(sandbox) {
-  const problems = [];
-  const ranges = { stepMinutes: [1, 1440], runMinutes: [1, 10080], diskGb: [1, 10000], minFreeGb: [0, 10000], diskCheckSeconds: [10, 3600], cleanupDays: [0, 3650] };
-  for (const [key, [min, max]] of Object.entries(ranges)) {
-    const value = sandbox?.[key];
-    if (value !== undefined && !(typeof value === "number" && Number.isFinite(value) && value >= min && value <= max)) {
-      problems.push(`"sandbox.${key}" must be a number from ${min} to ${max}`);
-    }
+const LIMIT_RANGES: Record<keyof LimitsConfig, [number, number]> = { stepMinutes: [1, 1440], runMinutes: [1, 10080], diskGb: [1, 10000], minFreeGb: [0, 10000], diskCheckSeconds: [10, 3600], cleanupDays: [0, 3650] };
+const LIMIT_KEYS = Object.keys(LIMIT_RANGES) as (keyof LimitsConfig)[];
+
+// The limits the owner set, checked. A key with a problem is left out.
+function readLimits(sandbox: unknown, problems: string[]): Partial<LimitsConfig> {
+  const out: Partial<LimitsConfig> = {};
+  for (const key of LIMIT_KEYS) {
+    const [min, max] = LIMIT_RANGES[key];
+    const value = isRecord(sandbox) ? sandbox[key] : undefined;
+    if (value === undefined) continue;
+    if (isNumber(value) && value >= min && value <= max) out[key] = value;
+    else problems.push(`"sandbox.${key}" must be a number from ${min} to ${max}`);
   }
+  return out;
+}
+
+/** What is wrong with the limits in the raw "sandbox" of config.json. */
+export function limitProblems(sandbox: unknown): string[] {
+  const problems: string[] = [];
+  readLimits(sandbox, problems);
   return problems;
 }
 
-/** @param {any} egress the raw "sandbox.egress" of config.json @returns {string[]} */
-export function egressProblems(egress) {
-  if (egress === undefined) return [];
-  if (egress === null || typeof egress !== "object" || Array.isArray(egress)) return ['"sandbox.egress" must be an object'];
-  const problems = [];
+const isPortList = (ports: unknown): ports is number[] => Array.isArray(ports) && ports.every((p) => Number.isInteger(p) && p > 0 && p < 65536);
+const isCredentialKind = (v: unknown): v is CredentialKind => v === "oauth" || v === "apiKey";
+// Ends up as a docker argument.
+const isImageName = (v: unknown): v is string => typeof v === "string" && /^[a-z0-9][\w./:@-]*$/i.test(v);
+
+// The raw "sandbox.egress" of config.json, checked. A key with a problem is left out.
+function readEgress(egress: unknown, problems: string[]): Partial<EgressConfig> {
+  if (egress === undefined) return {};
+  if (!isRecord(egress)) {
+    problems.push('"sandbox.egress" must be an object');
+    return {};
+  }
+  const out: Partial<EgressConfig> = {};
   const { enabled, allow, ports, credential, image } = egress;
-  if (enabled !== undefined && typeof enabled !== "boolean") problems.push('"sandbox.egress.enabled" must be true or false');
-  if (allow !== undefined && !isHostList(allow)) {
-    problems.push('"sandbox.egress.allow" must be a list of host names, each exact or like "*.example.com"');
-  }
-  if (ports !== undefined && !(Array.isArray(ports) && ports.every((p) => Number.isInteger(p) && p > 0 && p < 65536))) {
-    problems.push('"sandbox.egress.ports" must be a list of port numbers');
-  }
-  if (credential !== undefined && credential !== "oauth" && credential !== "apiKey") {
-    problems.push('"sandbox.egress.credential" must be "oauth" or "apiKey"');
-  }
-  // Ends up as a docker argument.
-  if (image !== undefined && (typeof image !== "string" || !/^[a-z0-9][\w./:@-]*$/i.test(image))) {
-    problems.push('"sandbox.egress.image" is not a valid image name');
-  }
+  if (isBoolean(enabled)) out.enabled = enabled;
+  else if (enabled !== undefined) problems.push('"sandbox.egress.enabled" must be true or false');
+  if (isHostList(allow)) out.allow = allow;
+  else if (allow !== undefined) problems.push('"sandbox.egress.allow" must be a list of host names, each exact or like "*.example.com"');
+  if (isPortList(ports)) out.ports = ports;
+  else if (ports !== undefined) problems.push('"sandbox.egress.ports" must be a list of port numbers');
+  if (isCredentialKind(credential)) out.credential = credential;
+  else if (credential !== undefined) problems.push('"sandbox.egress.credential" must be "oauth" or "apiKey"');
+  if (isImageName(image)) out.image = image;
+  else if (image !== undefined) problems.push('"sandbox.egress.image" is not a valid image name');
+  return out;
+}
+
+/** What is wrong with the raw "sandbox.egress" of config.json. */
+export function egressProblems(egress: unknown): string[] {
+  const problems: string[] = [];
+  readEgress(egress, problems);
   return problems;
 }
 
-export function checkConfig(raw) {
-  const problems = [];
-  const text = (key, re) => {
-    if (typeof raw[key] !== "string" || !re.test(raw[key])) problems.push(`"${key}" is missing or not valid`);
+const isMount = (v: unknown): v is { host: string; sandbox: string } => isRecord(v) && isString(v.host) && isString(v.sandbox);
+const isMountList = (v: unknown): v is { host: string; sandbox: string }[] => Array.isArray(v) && v.every(isMount);
+const isEnvMap = (v: unknown): v is Record<string, string> => isRecord(v) && Object.values(v).every(isString);
+const isReviewBot = (v: unknown): v is { login: string; name: string } => isRecord(v) && isString(v.login) && isString(v.name);
+
+/** Reads config.json's parsed content. Throws with every problem it found. */
+export function checkConfig(raw: unknown): Config {
+  const problems: string[] = [];
+  const top = isRecord(raw) ? raw : {};
+  if (!isRecord(raw)) problems.push("the file must hold one JSON object");
+  const text = (key: string, re: RegExp): string => {
+    const value = top[key];
+    if (typeof value === "string" && re.test(value)) return value;
+    problems.push(`"${key}" is missing or not valid`);
+    return "";
   };
-  text("name", /^.{1,60}$/);
-  text("repo", /^(\/|~\/)/);
+  // A key the code reads without checking it again. Left out, or null where
+  // that means "none", gives the fallback.
+  const field = <T, F>(from: Record<string, unknown>, key: string, name: string, is: (v: unknown) => v is T, what: string, fallback: F, nullIsNone = true): T | F => {
+    const value = from[key];
+    if (value === undefined || (nullIsNone && value === null)) return fallback;
+    if (is(value)) return value;
+    problems.push(`"${name}" must be ${what}`);
+    return fallback;
+  };
+  const section = (key: string): Record<string, unknown> => field(top, key, key, isRecord, "an object", {});
+
+  const name = text("name", /^.{1,60}$/);
+  const repo = text("repo", /^(\/|~\/)/);
   // These end up in git and shell arguments.
-  text("baseBranch", /^[A-Za-z0-9][\w./-]*$/);
-  text("issuePrefix", /^[A-Z][A-Z0-9]{0,9}$/);
-  text("github", /^[\w.-]+\/[\w.-]+$/);
-  if (raw.issuePrefix === "CHAT") problems.push('"issuePrefix" cannot be CHAT, crewlead uses it for work without an issue');
+  const baseBranch = text("baseBranch", /^[A-Za-z0-9][\w./-]*$/);
+  const issuePrefix = text("issuePrefix", /^[A-Z][A-Z0-9]{0,9}$/);
+  const github = text("github", /^[\w.-]+\/[\w.-]+$/);
+  if (issuePrefix === "CHAT") problems.push('"issuePrefix" cannot be CHAT, crewlead uses it for work without an issue');
+
+  const rawSandbox = section("sandbox");
   // How many commits of the base branch a sandbox gets. Older history stays out.
-  const depth = raw.sandbox?.cloneDepth;
-  if (depth !== undefined && (!Number.isInteger(depth) || depth < 1)) problems.push('"sandbox.cloneDepth" must be a whole number from 1 up');
+  const depth = rawSandbox.cloneDepth;
+  if (depth !== undefined && !(isNumber(depth) && Number.isInteger(depth) && depth >= 1)) problems.push('"sandbox.cloneDepth" must be a whole number from 1 up');
   // Optional: the one tailnet name the dashboard answers to, besides this computer.
-  if (raw.publicHost != null && (typeof raw.publicHost !== "string" || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/i.test(raw.publicHost))) {
+  const publicHost = top.publicHost;
+  if (publicHost != null && (typeof publicHost !== "string" || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/i.test(publicHost))) {
     problems.push('"publicHost" must be a bare host name, like my-pc.example.ts.net');
   }
-  problems.push(...egressProblems(raw.sandbox?.egress), ...limitProblems(raw.sandbox));
-  if (raw.phone?.buildAllow !== undefined && !isHostList(raw.phone.buildAllow)) {
-    problems.push('"phone.buildAllow" must be a list of host names, each exact or like "*.example.com"');
+  const egress = readEgress(rawSandbox.egress, problems);
+  const limits = readLimits(rawSandbox, problems);
+  const inSandbox = <T, F>(key: string, is: (v: unknown) => v is T, what: string, fallback: F, nullIsNone = false) => field(rawSandbox, key, `sandbox.${key}`, is, what, fallback, nullIsNone);
+
+  const phone: PhoneConfig | null = field(top, "phone", "phone", isRecord, "an object or null", null);
+  if (phone) {
+    if (phone.buildAllow !== undefined && !isHostList(phone.buildAllow)) {
+      problems.push('"phone.buildAllow" must be a list of host names, each exact or like "*.example.com"');
+    }
+    for (const key of ["sdk", "avd", "package", "buildNetwork"]) if (phone[key] !== undefined && !isString(phone[key])) problems.push(`"phone.${key}" must be text`);
+    for (const key of ["port", "apiPort"]) if (phone[key] !== undefined && !isNumber(phone[key])) problems.push(`"phone.${key}" must be a number`);
   }
-  if (problems.length) throw new Error(`${path.join(configDir, "config.json")}: ${problems.join("; ")}`);
-  return {
-    ...raw,
-    repo: expand(raw.repo),
-    dataDir: expand(raw.dataDir ?? "~/.local/share/crewlead"),
-    reviewBot: raw.reviewBot ?? null,
-    humanOnlyMarker: raw.humanOnlyMarker ?? null,
-    sensitivePaths: raw.sensitivePaths ?? [],
-    sandbox: { image: "crewlead:local", memory: "8g", cpus: 4, cloneDepth: 1, install: [], webInstall: [], mounts: [], ...LIMIT_DEFAULTS, ...raw.sandbox, egress: { ...EGRESS_DEFAULTS, ...raw.sandbox?.egress } },
-    services: { mongo: false, redis: false, env: {}, ...raw.services },
-    phone: raw.phone ?? null,
-    web: raw.web ?? null,
-    voice: raw.voice ?? null,
-    leadModel: raw.leadModel ?? "claude-opus-5-6",
-    publicHost: raw.publicHost?.toLowerCase() ?? null,
+  const rawServices = section("services");
+  const rawWeb = field(top, "web", "web", isRecord, "an object or null", null);
+  const rawVoice = field(top, "voice", "voice", isRecord, "an object or null", null);
+
+  const config: Config = {
+    ...top,
+    name,
+    baseBranch,
+    issuePrefix,
+    github,
+    repo: expand(repo),
+    dataDir: expand(field(top, "dataDir", "dataDir", isString, "a path", "~/.local/share/crewlead")),
+    reviewBot: field(top, "reviewBot", "reviewBot", isReviewBot, 'null or { "login": "...", "name": "..." }', null),
+    humanOnlyMarker: field(top, "humanOnlyMarker", "humanOnlyMarker", isString, "text", null),
+    sensitivePaths: field(top, "sensitivePaths", "sensitivePaths", isStringList, "a list of patterns", []),
+    sandbox: {
+      ...rawSandbox,
+      image: inSandbox("image", isString, "an image name", "crewlead:local"),
+      memory: inSandbox("memory", isString, 'text like "8g"', "8g"),
+      cpus: inSandbox("cpus", isNumber, "a number", 4),
+      cloneDepth: isNumber(depth) ? depth : 1,
+      install: inSandbox("install", isStringList, "a list of commands", []),
+      webInstall: inSandbox("webInstall", isStringList, "a list of commands", []),
+      mounts: inSandbox("mounts", isMountList, 'a list of { "host": "...", "sandbox": "..." }', []),
+      skills: inSandbox("skills", isStringList, "a list of folders", undefined, true),
+      linkedPaths: inSandbox("linkedPaths", isStringList, "a list of paths", undefined, true),
+      ...LIMIT_DEFAULTS,
+      ...limits,
+      egress: { ...EGRESS_DEFAULTS, ...egress },
+    },
+    services: {
+      ...rawServices,
+      mongo: field(rawServices, "mongo", "services.mongo", isBoolean, "true or false", false),
+      redis: field(rawServices, "redis", "services.redis", isBoolean, "true or false", false),
+      env: field(rawServices, "env", "services.env", isEnvMap, "an object of texts", {}),
+    },
+    phone,
+    web: rawWeb && {
+      ...rawWeb,
+      chrome: field(rawWeb, "chrome", "web.chrome", isString, "a path", undefined),
+      puppeteerFrom: field(rawWeb, "puppeteerFrom", "web.puppeteerFrom", isString, "a path", undefined),
+    },
+    voice: rawVoice && { ...rawVoice, id: field(rawVoice, "id", "voice.id", isString, "text", undefined) },
+    leadModel: field(top, "leadModel", "leadModel", isString, "a model id", "claude-opus-5-6"),
+    publicHost: typeof publicHost === "string" ? publicHost.toLowerCase() : null,
   };
+  if (problems.length) throw new Error(`${path.join(configDir, "config.json")}: ${problems.join("; ")}`);
+  return config;
 }
 
 // The run process is started by tmux, which does not carry the server's
@@ -177,7 +262,7 @@ const rawConfig = readText("config.json");
 if (!rawConfig) {
   throw new Error(`No config at ${path.join(configDir, "config.json")}. Copy example/ there first, or set CREWLEAD_DEMO=1.`);
 }
-export const config = checkConfig(JSON.parse(rawConfig));
+export const config: Config = checkConfig(JSON.parse(rawConfig));
 
 export const dataDir = demo ? configDir : config.dataDir;
 // Logs and issue text can be private, so only this user may read them.
@@ -187,7 +272,7 @@ export const baseRef = `origin/${config.baseBranch}`;
 export const LOCAL_PREFIX = "CHAT";
 export const trackerIdRe = new RegExp(`^${config.issuePrefix}-\\d+$`);
 export const issueIdRe = new RegExp(`^(${config.issuePrefix}|${LOCAL_PREFIX})-\\d+$`);
-export const branchFor = (issueId) => `agent/${issueId.toLowerCase()}`;
+export const branchFor = (issueId: string): string => `agent/${issueId.toLowerCase()}`;
 export const branchRe = new RegExp(`^agent/(${config.issuePrefix.toLowerCase()}|${LOCAL_PREFIX.toLowerCase()})-\\d+$`);
 export const configText = readText;
 export const sandboxEnv = () => parseEnv(readText("sandbox.env"));
@@ -195,7 +280,6 @@ export const sandboxEnv = () => parseEnv(readText("sandbox.env"));
 // Sandcastle also loads <repo>/.sandcastle/.env into every sandbox, and fills
 // its empty values from this process, which holds the host's secrets. Returns
 // the names in it that sandbox.env does not allow.
-/** @param {string} repoEnvText @param {Record<string, string>} allowed */
-export const extraSandboxKeys = (repoEnvText, allowed) =>
+export const extraSandboxKeys = (repoEnvText: string, allowed: Record<string, string>): string[] =>
   Object.keys(parseEnv(repoEnvText)).filter((k) => !(k in allowed));
 export const hostPath = expand;

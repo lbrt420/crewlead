@@ -37,6 +37,8 @@ import { startDeviceBridge, type DeviceBridge } from "./lib/device-bridge.mts";
 import { makeWalkthroughVideo } from "./lib/voiceover.mts";
 import { CloneError, createBranchDoor, createRunClone, dropLinkedPaths, fetchAgentBranch, fetchAgentBranchSync, removeRunClone, retireRunClone, sealRunClone } from "./lib/run-clone.mts";
 import { safeGit } from "./lib/safe-git.mts";
+import { parseRunRecord } from "./lib/guards.mts";
+import type { NamedStep } from "./types.mts";
 import { readFromAgentDir } from "./lib/safe-write.mts";
 import { buildEgressEnv, egressEnabled, startBuildEgress, startEgress, stopBuildEgressSync, stopEgressSync, withoutCredentials, type RunEgress } from "./lib/egress.mts";
 import { sandboxFilters, sandboxHardening } from "./lib/hardening.mts";
@@ -164,17 +166,20 @@ const scope = scopeOf(title);
 // dashboard already wrote the queued run with the request; this attempt builds
 // on the branch and commits of the earlier ones.
 const continuing = process.argv.includes("--continue");
-const queued =
-  continuing || process.argv.includes("--from-run")
-    ? JSON.parse(await readFile(path.join(dataDir, "runs", `${issueId}.json`), "utf8").catch(() => "{}"))
-    : null;
+const queuedText = continuing || process.argv.includes("--from-run") ? await readFile(path.join(dataDir, "runs", `${issueId}.json`), "utf8").catch(() => null) : null;
+const queued = queuedText === null ? null : parseRunRecord(queuedText);
+// Going on with the default workflow would be a different run than the one that was asked for.
+if (queuedText !== null && !queued) {
+  console.error(`runs/${issueId}.json is not a readable run file.`);
+  process.exit(1);
+}
 const workflow: Workflow = queued?.workflow ?? (await new WorkflowStore(dataDir).find(flag("workflow")));
-type Step = Workflow["steps"][number] & { key: string; agent: string; label: string };
-const steps = namedSteps(workflow.steps) as Step[];
+type Step = NamedStep;
+const steps = namedSteps(workflow.steps);
 const stepOf = (kind: string) => steps.find((s) => s.kind === kind);
 let carry: ConstructorParameters<typeof RunState>[1]["carry"];
 if (continuing) {
-  if (!Array.isArray(queued.feedback) || !queued.feedback.length) {
+  if (!queued?.feedback?.length) {
     console.error(`--continue needs a change request in runs/${issueId}.json`);
     process.exit(1);
   }
@@ -513,7 +518,7 @@ try {
   // choice and is used as it is.
   const ownBuildNetwork = typeof config.phone?.buildNetwork === "string";
   if (gated && usesPhone && !ownBuildNetwork) {
-    buildEgress = await startBuildEgress(issueId, config.phone.buildAllow ?? BUILD_ALLOW_DEFAULT);
+    buildEgress = await startBuildEgress(issueId, config.phone?.buildAllow ?? BUILD_ALLOW_DEFAULT);
   }
   if (usesPhone || usesWeb) {
     bridge = await startDeviceBridge({

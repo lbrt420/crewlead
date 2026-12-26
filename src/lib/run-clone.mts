@@ -8,46 +8,45 @@
 // never runs git inside it after that point: it only fetches from it by URL,
 // which makes git read it through upload-pack with the flags in safe-git.mts.
 
-import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, type Dirent, type Stats } from "node:fs";
 import { chmod, lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { branchFor, branchRe, issueIdRe } from "../config.mts";
+import { errorCode, failureText, isRecord } from "./guards.mts";
 import { FETCH_FLAGS, gitFileUrl, gitReason, isRefName, isSha, safeGit, safeGitSync } from "./safe-git.mts";
 
 export class CloneError extends Error {
-  /** @param {string} code @param {string} message */
-  constructor(code, message) {
+  code: string;
+  constructor(code: string, message: string) {
     super(message);
     this.code = code;
   }
 }
 
-/** @param {string} dataDir */
-export const clonesDir = (dataDir) => path.join(dataDir, "clones");
+export const clonesDir = (dataDir: string): string => path.join(dataDir, "clones");
 
-/** @param {string} dataDir @param {string} issueId */
-export function cloneDirFor(dataDir, issueId) {
+export function cloneDirFor(dataDir: string, issueId: string): string {
   // The id becomes a folder name that is later removed recursively.
   if (typeof issueId !== "string" || !issueIdRe.test(issueId)) throw new CloneError("bad_id", `Not a run id: ${String(issueId)}`);
   return path.join(clonesDir(dataDir), issueId);
 }
 
 /** Where Sandcastle puts the run's worktree: the folder mounted into the sandbox. */
-export function worktreeDirFor(dataDir, issueId, branch) {
+export function worktreeDirFor(dataDir: string, issueId: string, branch: string): string {
   checkBranch(branch);
   return path.join(cloneDirFor(dataDir, issueId), ".sandcastle", "worktrees", branch.replaceAll("/", "-"));
 }
 
-function checkBranch(branch) {
+function checkBranch(branch: string): void {
   if (typeof branch !== "string" || !branchRe.test(branch)) throw new CloneError("bad_branch", `Not an agent branch: ${String(branch)}`);
 }
 
-const isDir = async (p) => (await lstat(p).catch(() => null))?.isDirectory() ?? false;
+const isDir = async (p: string): Promise<boolean> => (await lstat(p).catch(() => null))?.isDirectory() ?? false;
 
 /** True when the run has a clone on disk. */
-export const hasRunClone = (dataDir, issueId) => isDir(path.join(cloneDirFor(dataDir, issueId), ".git"));
+export const hasRunClone = (dataDir: string, issueId: string): Promise<boolean> => isDir(path.join(cloneDirFor(dataDir, issueId), ".git"));
 
-async function commitOf(repoDir, rev, untrusted = false) {
+async function commitOf(repoDir: string, rev: string, untrusted = false): Promise<string | null> {
   const sha = await safeGit(repoDir, ["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { untrusted }).catch(() => "");
   return isSha(sha) ? sha : null;
 }
@@ -63,11 +62,26 @@ async function commitOf(repoDir, rev, untrusted = false) {
  * Returns `baseSha`, the commit the work is measured against from here on. It
  * is the fetched tip of the base branch, or for a reused branch the point
  * where that branch left the base branch.
- *
- * @param {{ repoRoot: string, dataDir: string, issueId: string, branch: string, baseBranch: string, remote?: string, depth?: number, reuseBranch?: boolean }} o
- * @returns {Promise<{ dir: string, baseSha: string, remoteSha: string, branchSha: string | null }>}
  */
-export async function createRunClone({ repoRoot, dataDir, issueId, branch, baseBranch, remote = "origin", depth = 1, reuseBranch = false }) {
+export async function createRunClone({
+  repoRoot,
+  dataDir,
+  issueId,
+  branch,
+  baseBranch,
+  remote = "origin",
+  depth = 1,
+  reuseBranch = false,
+}: {
+  repoRoot: string;
+  dataDir: string;
+  issueId: string;
+  branch: string;
+  baseBranch: string;
+  remote?: string;
+  depth?: number;
+  reuseBranch?: boolean;
+}): Promise<{ dir: string; baseSha: string; remoteSha: string; branchSha: string | null }> {
   checkBranch(branch);
   if (!isRefName(baseBranch) || !isRefName(remote)) throw new CloneError("bad_base", `Not a branch this tool can clone: ${remote}/${baseBranch}`);
   if (!Number.isInteger(depth) || depth < 1) throw new CloneError("bad_depth", `"sandbox.cloneDepth" must be a whole number from 1 up, not ${depth}`);
@@ -106,14 +120,14 @@ export async function createRunClone({ repoRoot, dataDir, issueId, branch, baseB
     await safeGit(null, ["init", "--quiet", "--template=", "--initial-branch=crewlead-unused", dir], { untrusted: true });
     // By URL and without a remote entry: no hardlinked or shared objects, and
     // nothing in the clone that names the owner's repo.
-    const fetchIn = (refspec, deep) =>
+    const fetchIn = (refspec: string, deep: number) =>
       safeGit(dir, ["fetch", ...FETCH_FLAGS, `--depth=${deep}`, gitFileUrl(repoRoot), refspec], { untrusted: true, timeout: 600_000 });
     if (reuseBranch) {
       // A commit count is never less than the distance to the fork point, so
       // this depth always reaches it.
       await fetchIn(`+refs/heads/${branch}:refs/heads/${branch}`, ahead + depth);
       const got = await commitOf(dir, `refs/heads/${branch}`, true);
-      if (got !== existing) throw new CloneError("clone_failed", `Branch ${branch} moved while it was being cloned. Start the attempt again.`);
+      if (!got || got !== existing) throw new CloneError("clone_failed", `Branch ${branch} moved while it was being cloned. Start the attempt again.`);
       const reaches = await safeGit(dir, ["merge-base", "--is-ancestor", baseSha, got], { untrusted: true }).then(() => true, () => false);
       if (!reaches) throw new CloneError("clone_failed", `The clone of ${branch} does not reach the commit it started from (${baseSha.slice(0, 9)})`);
       // The agents' prompts name the base as <remote>/<branch>.
@@ -135,13 +149,13 @@ export async function createRunClone({ repoRoot, dataDir, issueId, branch, baseB
 
 // `force` lets the branch be replaced. Only the attempt that created the
 // branch passes it; later attempts must build on what is there.
-function fetchOutArgs(cloneDir, branch, force) {
+function fetchOutArgs(cloneDir: string, branch: string, force: boolean): string[] {
   return ["fetch", ...FETCH_FLAGS, gitFileUrl(cloneDir), `${force ? "+" : ""}refs/heads/${branch}:refs/heads/${branch}`];
 }
 
 // null: the clone has no such branch yet, which is not an error.
-function fetchOutError(err, branch) {
-  const text = String(err?.stderr || err?.message || err);
+function fetchOutError(err: unknown, branch: string): CloneError | null {
+  const text = failureText(err);
   if (/couldn't find remote ref/.test(text)) return null;
   if (/non-fast-forward/.test(text)) {
     return new CloneError("non_fast_forward", `The sandbox rewrote commits that ${branch} already had from an earlier attempt, so its work was not taken over. The branch on this computer is unchanged.`);
@@ -150,7 +164,7 @@ function fetchOutError(err, branch) {
   if (held) {
     return new CloneError("branch_checked_out", `Branch ${branch} is checked out at ${held[1]}, so the agents' commits could not be brought in. Switch that checkout to another branch.`);
   }
-  if (err?.killed || err?.code === "ETIMEDOUT") return new CloneError("fetch_out_failed", `Fetching ${branch} out of the run's clone took too long`);
+  if ((isRecord(err) && err.killed) || errorCode(err) === "ETIMEDOUT") return new CloneError("fetch_out_failed", `Fetching ${branch} out of the run's clone took too long`);
   return new CloneError("fetch_out_failed", `Could not bring ${branch} out of the run's clone: ${gitReason(err)}`);
 }
 
@@ -164,12 +178,13 @@ const GIT_REDIRECTS = ["commondir", "objects/info/alternates", "objects/info/htt
  * and a fetch would then read those as the host's user. `list` reads one
  * folder with file types.
  */
-function gitDirProblem(gitDir, top, list) {
+function gitDirProblem(gitDir: string, top: Stats, list: (folder: string) => Dirent[]): string | null {
   if (top.isSymbolicLink()) return `${gitDir} is a link`;
   if (!top.isDirectory()) return `${gitDir} is not a folder`;
   const folders = [gitDir];
   while (folders.length) {
     const dir = folders.pop();
+    if (dir === undefined) break;
     for (const entry of list(dir)) {
       const at = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) return `${at} is a link`;
@@ -180,26 +195,26 @@ function gitDirProblem(gitDir, top, list) {
   return null;
 }
 
-const tampered = (branch, problem) =>
+const tampered = (branch: string, problem: string): CloneError =>
   new CloneError("clone_tampered", `The run's clone was changed in a way this computer does not fetch from (${problem}), so the commits of ${branch} were not taken over. The branch on this computer is unchanged.`);
 
 // Where a run notes that it took its last look into its clone. Outside the
 // clone, which the sandbox can write to.
-const sealFile = (dataDir, issueId) => path.join(dataDir, "sealed-clones", path.basename(cloneDirFor(dataDir, issueId)));
+const sealFile = (dataDir: string, issueId: string): string => path.join(dataDir, "sealed-clones", path.basename(cloneDirFor(dataDir, issueId)));
 
 /**
  * Marks the run's clone as done with: nothing is fetched out of it again, by
  * this run, a later sweep or the next attempt. What it got after the run's
  * last fetch was never checked by any step.
  */
-export async function sealRunClone({ dataDir, issueId }) {
+export async function sealRunClone({ dataDir, issueId }: { dataDir: string; issueId: string }): Promise<void> {
   const file = sealFile(dataDir, issueId);
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   await writeFile(file, `${new Date().toISOString()}\n`);
 }
 
-/** @returns {string | null} the clone to fetch from, or null when there is none or it is sealed. */
-function fetchOutSource(dataDir, issueId, branch) {
+/** The clone to fetch from, or null when there is none or it is sealed. */
+function fetchOutSource(dataDir: string, issueId: string, branch: string): string | null {
   checkBranch(branch);
   const dir = cloneDirFor(dataDir, issueId);
   if (existsSync(sealFile(dataDir, issueId))) return null;
@@ -212,15 +227,21 @@ function fetchOutSource(dataDir, issueId, branch) {
   return dir;
 }
 
+interface FetchOut {
+  repoRoot: string;
+  dataDir: string;
+  issueId: string;
+  branch: string;
+  force?: boolean;
+  timeout?: number;
+}
+
 /**
  * Brings refs/heads/<branch>, and nothing else, from the run's clone into the
  * owner's repo. Returns the commit the branch is on there afterwards, or null
  * when neither the clone nor the owner's repo has the branch.
- *
- * @param {{ repoRoot: string, dataDir: string, issueId: string, branch: string, force?: boolean, timeout?: number }} o
- * @returns {Promise<string | null>}
  */
-export async function fetchAgentBranch({ repoRoot, dataDir, issueId, branch, force = false, timeout = 120_000 }) {
+export async function fetchAgentBranch({ repoRoot, dataDir, issueId, branch, force = false, timeout = 120_000 }: FetchOut): Promise<string | null> {
   const dir = fetchOutSource(dataDir, issueId, branch);
   if (dir) {
     try {
@@ -236,9 +257,8 @@ export async function fetchAgentBranch({ repoRoot, dataDir, issueId, branch, for
 /**
  * The same for a signal handler: blocking and short, because nothing async
  * survives there. Does nothing when the clone is gone or sealed.
- * @param {{ repoRoot: string, dataDir: string, issueId: string, branch: string, force?: boolean, timeout?: number }} o
  */
-export function fetchAgentBranchSync({ repoRoot, dataDir, issueId, branch, force = false, timeout = 20_000 }) {
+export function fetchAgentBranchSync({ repoRoot, dataDir, issueId, branch, force = false, timeout = 20_000 }: FetchOut): void {
   const dir = fetchOutSource(dataDir, issueId, branch);
   if (!dir) return;
   try {
@@ -258,21 +278,19 @@ export function fetchAgentBranchSync({ repoRoot, dataDir, issueId, branch, force
  * and after `last()` the branch in the owner's repo no longer moves: what was
  * checked and reported is what gets pushed.
  *
- * @param {() => Promise<string | null>} fetchOut  Fetches and returns the branch's commit.
- * @param {() => Promise<void>} [seal]  Makes the end hold for other processes too (see sealRunClone).
+ * `fetchOut` fetches and returns the branch's commit. `seal` makes the end
+ * hold for other processes too (see sealRunClone).
  */
-export function createBranchDoor(fetchOut, seal = async () => {}) {
-  let queue = Promise.resolve();
+export function createBranchDoor(fetchOut: () => Promise<string | null>, seal: () => Promise<void> = async () => {}) {
+  let queue: Promise<void> = Promise.resolve();
   let closed = false;
   let agentMayAsk = true;
-  /** @param {() => Promise<string | null>} fn @returns {Promise<string | null>} */
-  const inTurn = (fn) => {
+  const inTurn = (fn: () => Promise<string | null>): Promise<string | null> => {
     const next = queue.then(fn);
     queue = next.then(() => {}, () => {});
     return next;
   };
-  /** @returns {Promise<never>} */
-  const refuse = async () => {
+  const refuse = async (): Promise<never> => {
     throw new CloneError("door_closed", "The run is past its last step, so no more commits are taken over from the sandbox.");
   };
   return {
@@ -303,10 +321,8 @@ export function createBranchDoor(fetchOut, seal = async () => {}) {
  * else. A path is only touched when the folder it sits in really is inside
  * the worktree: with a link on the way there, the "link" to drop would be a
  * file in some other folder of this computer.
- *
- * @param {string} tree @param {string[]} linkedPaths
  */
-export async function dropLinkedPaths(tree, linkedPaths) {
+export async function dropLinkedPaths(tree: string, linkedPaths: string[]): Promise<void> {
   const root = await realpath(tree).catch(() => null);
   // A worktree that is itself a link is not one of ours.
   if (!root || root !== path.resolve(tree)) return;
@@ -314,7 +330,7 @@ export async function dropLinkedPaths(tree, linkedPaths) {
     const at = path.resolve(root, link);
     if (!at.startsWith(root + path.sep)) continue;
     const parent = await realpath(path.dirname(at)).catch(() => null);
-    if (parent !== root && !parent?.startsWith(root + path.sep)) continue;
+    if (!parent || (parent !== root && !parent.startsWith(root + path.sep))) continue;
     const real = path.join(parent, path.basename(at));
     if ((await lstat(real).catch(() => null))?.isSymbolicLink()) await rm(real, { force: true });
   }
@@ -322,10 +338,11 @@ export async function dropLinkedPaths(tree, linkedPaths) {
 
 // Gives the owner back the rights on every real folder under `dir`. Links are
 // never followed: chmod on one would change what it points at.
-async function makeRemovable(dir) {
+async function makeRemovable(dir: string): Promise<void> {
   const folders = [dir];
   while (folders.length) {
     const at = folders.pop();
+    if (at === undefined) break;
     await chmod(at, 0o700).catch(() => {});
     for (const entry of await readdir(at, { withFileTypes: true }).catch(() => [])) {
       if (entry.isDirectory()) folders.push(path.join(at, entry.name));
@@ -337,18 +354,16 @@ async function makeRemovable(dir) {
  * Deletes a run's clone. `linkedPaths` (config `sandbox.linkedPaths`) are
  * paths a project hook may have linked into a worktree from the owner's
  * checkout; such links are dropped first, though removal never follows links.
- *
- * @param {{ dataDir: string, issueId: string, linkedPaths?: string[] }} o
- * @returns {Promise<boolean>} whether there was a clone
+ * Returns whether there was a clone.
  */
-export async function removeRunClone({ dataDir, issueId, linkedPaths = [] }) {
+export async function removeRunClone({ dataDir, issueId, linkedPaths = [] }: { dataDir: string; issueId: string; linkedPaths?: string[] }): Promise<boolean> {
   const dir = cloneDirFor(dataDir, issueId);
   const info = await lstat(dir).catch(() => null);
   if (!info) return false;
   const trees = path.join(dir, ".sandcastle", "worktrees");
   // The data folder itself may sit behind a link of the owner's making.
   const realTrees = await realpath(trees).catch(() => null);
-  for (const tree of realTrees ? await readdir(realTrees).catch(() => []) : []) await dropLinkedPaths(path.join(realTrees, tree), linkedPaths);
+  if (realTrees) for (const tree of await readdir(realTrees).catch((): string[] => [])) await dropLinkedPaths(path.join(realTrees, tree), linkedPaths);
   try {
     await rm(dir, { recursive: true, force: true, maxRetries: 2 }).catch(async () => {
       // An agent can take its own folders' write bit away, and rm then fails.
@@ -362,6 +377,13 @@ export async function removeRunClone({ dataDir, issueId, linkedPaths = [] }) {
   return true;
 }
 
+/** What became of one clone, as a cleanup reports it. */
+export interface CloneFate {
+  id: string;
+  action: "none" | "removed" | "kept";
+  reason: string;
+}
+
 /**
  * Ends a clone that outlived its run (stopped, crashed, rebooted): what its
  * branch holds beyond the owner's repo is fetched out, then it is removed.
@@ -369,11 +391,22 @@ export async function removeRunClone({ dataDir, issueId, linkedPaths = [] }) {
  *
  * Rewritten history is the exception: the branch in the owner's repo is the
  * record of what earlier steps produced, so it wins and the clone goes.
- *
- * @param {{ repoRoot: string, dataDir: string, issueId: string, branch?: string, linkedPaths?: string[], force?: boolean }} o
- * @returns {Promise<{ id: string, action: "none" | "removed" | "kept", reason: string }>}
  */
-export async function retireRunClone({ repoRoot, dataDir, issueId, branch = branchFor(issueId), linkedPaths = [], force = false }) {
+export async function retireRunClone({
+  repoRoot,
+  dataDir,
+  issueId,
+  branch = branchFor(issueId),
+  linkedPaths = [],
+  force = false,
+}: {
+  repoRoot: string;
+  dataDir: string;
+  issueId: string;
+  branch?: string;
+  linkedPaths?: string[];
+  force?: boolean;
+}): Promise<CloneFate> {
   const dir = cloneDirFor(dataDir, issueId);
   if (!(await lstat(dir).catch(() => null))) return { id: issueId, action: "none", reason: "no clone" };
   let reason = "its branch is in the repo";
@@ -393,14 +426,23 @@ export async function retireRunClone({ repoRoot, dataDir, issueId, branch = bran
 /**
  * Retires every clone whose run is not alive. Meant for server start and for
  * a periodic cleanup. `isLive(id)` says whether a run is queued or running.
- *
- * @param {{ repoRoot: string, dataDir: string, isLive: (id: string) => boolean | Promise<boolean>, linkedPaths?: string[], force?: boolean }} o
- * @returns {Promise<{ id: string, action: "none" | "removed" | "kept", reason: string }[]>}
  */
-export async function sweepClones({ repoRoot, dataDir, isLive, linkedPaths = [], force = false }) {
-  const results = [];
-  const entries = await readdir(clonesDir(dataDir), { withFileTypes: true }).catch((err) => {
-    if (err.code === "ENOENT") return [];
+export async function sweepClones({
+  repoRoot,
+  dataDir,
+  isLive,
+  linkedPaths = [],
+  force = false,
+}: {
+  repoRoot: string;
+  dataDir: string;
+  isLive: (id: string) => boolean | Promise<boolean>;
+  linkedPaths?: string[];
+  force?: boolean;
+}): Promise<CloneFate[]> {
+  const results: CloneFate[] = [];
+  const entries = await readdir(clonesDir(dataDir), { withFileTypes: true }).catch((err: unknown): Dirent[] => {
+    if (errorCode(err) === "ENOENT") return [];
     throw err;
   });
   for (const entry of entries) {

@@ -5,13 +5,17 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { branchRe, config } from "./config.mts";
+import { failureText } from "./lib/guards.mts";
 import { gitReason, isSha, safeGit } from "./lib/safe-git.mts";
+import type { RunRecord } from "./types.mts";
 
 const exec = promisify(execFile);
 const BASE = config.baseBranch;
 
 export class PrError extends Error {
-  constructor(status, code, message) {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
     super(message);
     this.status = status;
     this.code = code;
@@ -20,38 +24,39 @@ export class PrError extends Error {
 
 // Issue titles start with the scope tag ("[BACKEND] ..."); the PR template
 // wants "[AREA][TYPE] title".
-export function prTitle(run) {
+export function prTitle(run: RunRecord): string {
   const tag = run.title.match(/^\[([^\]]+)\]\s*/);
   const area = (tag?.[1] ?? "BACKEND").toUpperCase().replace(/[\s_]+/g, " ");
   const bare = tag ? run.title.slice(tag[0].length) : run.title;
   // Agent commits mix types (test, fix, review fixes); the strongest wins.
-  const types = run.commits.map((c) => c.subject.match(/^(\w+)\(/)?.[1]);
+  const types = (run.commits ?? []).map((c) => c.subject.match(/^(\w+)\(/)?.[1]);
   const type = ["feat", "fix", "perf", "refactor"].find((t) => types.includes(t)) ?? "chore";
   return `[${area}][${type.toUpperCase()}] ${bare} (${run.id})`;
 }
 
-function walkthroughNotes(run) {
-  if (!run.phases.some((p) => p.key === "walkthrough")) return "- Not tried on the running app: the workflow had no walkthrough step.";
-  const last = run.rounds?.at(-1);
+function walkthroughNotes(run: RunRecord): string {
+  const rounds = run.rounds ?? [];
+  if (!(run.phases ?? []).some((p) => p.key === "walkthrough")) return "- Not tried on the running app: the workflow had no walkthrough step.";
+  const last = rounds.at(-1);
   if (!last) return "- No walkthrough result.";
   const old = (last.iteration ?? 1) !== (run.iteration ?? 1) ? "\n- That was an earlier attempt. The latest one was not tried on the running app." : "";
   const mark = { pass: "[x]", fail: "[ ] FAILED:", human: "[ ] needs a human:" };
-  const fixes = run.rounds.length > 1 ? `\n- Fix rounds: ${run.rounds.length - 1}` : "";
+  const fixes = rounds.length > 1 ? `\n- Fix rounds: ${rounds.length - 1}` : "";
   return `- Walkthrough (round ${last.round}, real requests against the branch):${fixes}${old}\n${last.checks
     .map((c) => `  - ${mark[c.result] ?? "[ ]"} ${c.step}`)
     .join("\n")}`;
 }
 
-export function prBody(run) {
-  const phase = (key) => run.phases.find((p) => p.key === key);
+export function prBody(run: RunRecord): string {
+  const phase = (key: string) => (run.phases ?? []).find((p) => p.key === key);
   const writer = phase("implement")?.model ?? "unknown";
-  const reviewed = run.open?.unreviewed ? "the latest changes were not reviewed" : phase("review") ? `reviewed by ${phase("review").model ?? "unknown"}, both autonomous` : "not reviewed, the workflow had no review step";
-  const notes = [phase("implement"), phase("review")]
-    .filter((p) => p?.summary)
-    .map((p) => `**${p.label} (${p.model}):**\n${p.summary}`)
+  const review = phase("review");
+  const reviewed = run.open?.unreviewed ? "the latest changes were not reviewed" : review ? `reviewed by ${review.model ?? "unknown"}, both autonomous` : "not reviewed, the workflow had no review step";
+  const notes = [phase("implement"), review]
+    .flatMap((p) => (p?.summary ? [`**${p.label} (${p.model}):**\n${p.summary}`] : []))
     .join("\n\n");
   return `## What
-${run.commits.map((c) => `- ${c.subject} (${c.sha.slice(0, 9)})`).join("\n")}
+${(run.commits ?? []).map((c) => `- ${c.subject} (${c.sha.slice(0, 9)})`).join("\n")}
 
 ## Why
 - Issue ${run.id}: ${run.title}
@@ -139,21 +144,25 @@ const BUILT_IN_SENSITIVE = [
 
 const SENSITIVE = [...config.sensitivePaths.map((p) => new RegExp(p)), ...BUILT_IN_SENSITIVE];
 
-/** @param {string} file */
-export const isSensitivePath = (file) => SENSITIVE.some((re) => re.test(file));
+export const isSensitivePath = (file: string): boolean => SENSITIVE.some((re) => re.test(file));
 
 const LINK_MODE = "120000";
 const SUBMODULE_MODE = "160000";
 
+export interface RawDiffEntry {
+  status: string;
+  oldMode: string;
+  newMode: string;
+  paths: string[];
+}
+
 /**
  * Reads `git diff --raw -z`. A rename or copy, should git report one, comes
  * back with both of its paths.
- * @param {string} raw
- * @returns {{ status: string, oldMode: string, newMode: string, paths: string[] }[]}
  */
-export function parseRawDiff(raw) {
+export function parseRawDiff(raw: string): RawDiffEntry[] {
   const fields = raw.split("\0");
-  const entries = [];
+  const entries: RawDiffEntry[] = [];
   for (let i = 0; i < fields.length; i++) {
     const meta = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(fields[i]);
     if (!meta) {
@@ -169,13 +178,9 @@ export function parseRawDiff(raw) {
   return entries;
 }
 
-/**
- * The changed paths the owner must read before they are pushed.
- * @param {ReturnType<typeof parseRawDiff>} entries
- * @returns {string[]}
- */
-export function riskyChanges(entries) {
-  const found = new Set();
+/** The changed paths the owner must read before they are pushed. */
+export function riskyChanges(entries: RawDiffEntry[]): string[] {
+  const found = new Set<string>();
   for (const e of entries) {
     for (const file of e.paths) if (isSensitivePath(file)) found.add(file);
     // A link can point a build or a later agent at any file on the machine
@@ -191,7 +196,7 @@ export function riskyChanges(entries) {
 // The commit the branch is compared against. It is the one the host recorded
 // when it made the run's clone, and it must still be part of the base branch
 // as the remote has it right now. A ref name alone is never trusted.
-async function verifiedBase(repoRoot, run) {
+async function verifiedBase(repoRoot: string, run: RunRecord): Promise<string> {
   const tipRef = `refs/remotes/origin/${BASE}`;
   try {
     await safeGit(repoRoot, ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", `+refs/heads/${BASE}:${tipRef}`]);
@@ -211,7 +216,7 @@ async function verifiedBase(repoRoot, run) {
 }
 
 /** The `git diff` arguments of the guard, from the checked base to one commit id. */
-export function guardDiffArgs(base, tip) {
+export function guardDiffArgs(base: string, tip: string): string[] {
   return [
     "diff", "--raw", "-z", "--no-abbrev",
     // A moved file shows as its old path removed and its new path added, so
@@ -223,7 +228,7 @@ export function guardDiffArgs(base, tip) {
   ];
 }
 
-async function sensitivePaths(repoRoot, run, tip) {
+async function sensitivePaths(repoRoot: string, run: RunRecord, tip: string): Promise<string[]> {
   const base = await verifiedBase(repoRoot, run);
   try {
     return riskyChanges(parseRawDiff(await safeGit(repoRoot, guardDiffArgs(base, tip))));
@@ -237,7 +242,7 @@ async function sensitivePaths(repoRoot, run, tip) {
  * the check and the push then both use this id, so a branch that moves in
  * between changes nothing about what goes out.
  */
-async function pinnedTip(repoRoot, run) {
+async function pinnedTip(repoRoot: string, run: RunRecord): Promise<string> {
   const tip = await safeGit(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${run.branch}^{commit}`]).catch(() => "");
   if (!isSha(tip)) throw new PrError(404, "branch_missing", `Branch ${run.branch} no longer exists`);
   // The commit the run ended on is what its steps reviewed and its report shows.
@@ -250,13 +255,13 @@ async function pinnedTip(repoRoot, run) {
 /**
  * Returns the PR url and the commit that was pushed. Throws PrError with a
  * message fit for the dashboard.
- * @returns {Promise<{ url: string, sha: string }>}
  */
-export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }) {
+export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }: { repoRoot: string; run: RunRecord; allowSensitive?: boolean }): Promise<{ url: string; sha: string }> {
   if (run.status !== "done") throw new PrError(409, "not_done", "Only finished runs can open a PR");
   if (run.prUrl) throw new PrError(409, "pr_exists", "This run already has a PR");
   if (!run.commits?.length) throw new PrError(409, "no_commits", "The run made no commits");
-  if (!branchRe.test(run.branch)) throw new PrError(400, "bad_branch", "Unexpected branch name");
+  const branch = run.branch;
+  if (typeof branch !== "string" || !branchRe.test(branch)) throw new PrError(400, "bad_branch", "Unexpected branch name");
 
   const sha = await pinnedTip(repoRoot, run);
 
@@ -274,14 +279,14 @@ export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }) {
   // A plain push only: never force. If the remote branch moved, a human decides.
   // The commit id, not the branch name: exactly what was checked goes out.
   try {
-    await safeGit(repoRoot, pushArgs(run.branch, sha), { timeout: 600_000 });
+    await safeGit(repoRoot, pushArgs(branch, sha), { timeout: 600_000 });
   } catch (err) {
     throw new PrError(502, "push_failed", `git push failed: ${firstLine(err)}`);
   }
 
   const existing = await exec(
     "gh",
-    ["pr", "list", "--head", run.branch, "--base", BASE, "--state", "open", "--json", "url", "--jq", ".[0].url"],
+    ["pr", "list", "--head", branch, "--base", BASE, "--state", "open", "--json", "url", "--jq", ".[0].url"],
     { cwd: repoRoot },
   ).then((r) => r.stdout.trim(), () => "");
   if (existing) return { url: existing, sha };
@@ -289,12 +294,12 @@ export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }) {
   try {
     const child = exec(
       "gh",
-      ["pr", "create", "--base", BASE, "--head", run.branch, "--title", prTitle(run), "--body-file", "-"],
+      ["pr", "create", "--base", BASE, "--head", branch, "--title", prTitle(run), "--body-file", "-"],
       { cwd: repoRoot },
     );
     // gh may exit before reading stdin; an unhandled EPIPE would crash the server.
-    child.child.stdin.on("error", () => {});
-    child.child.stdin.end(prBody(run));
+    child.child.stdin?.on("error", () => {});
+    child.child.stdin?.end(prBody(run));
     const { stdout } = await child;
     const url = stdout.trim().split("\n").pop() ?? "";
     if (!/^https:\/\/github\.com\/.+\/pull\/\d+$/.test(url)) {
@@ -306,10 +311,9 @@ export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }) {
   }
 }
 
-/** @param {string} branch @param {string} sha */
-export const pushArgs = (branch, sha) => ["push", "--no-recurse-submodules", "origin", `${sha}:refs/heads/${branch}`];
+export const pushArgs = (branch: string, sha: string): string[] => ["push", "--no-recurse-submodules", "origin", `${sha}:refs/heads/${branch}`];
 
-function firstLine(err) {
-  const text = String(err?.stderr || err?.message || err).trim();
+function firstLine(err: unknown): string {
+  const text = failureText(err).trim();
   return text.split("\n").find((l) => l.trim()) ?? "unknown error";
 }

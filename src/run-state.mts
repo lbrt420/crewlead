@@ -10,133 +10,23 @@ import { roundsOf } from "../public/workflow-rules.js";
 import { initialPhases } from "./pipeline.mts";
 import { safeGit } from "./lib/safe-git.mts";
 
-// "setup", "pr", or the key of a workflow step ("plan", "review-2", ...).
-export type PhaseKey = string;
+import type { Phase, PhaseKey, PhaseStatus, Run, RunStatus, Tokens, WalkRound, Workflow } from "./types.mts";
 
-export interface Workflow {
-  id: string;
-  name: string;
-  fixRounds: number;
-  steps: { kind: string; model: string; instructions: string; label?: string }[];
-}
-export type PhaseStatus = "pending" | "running" | "done" | "failed" | "skipped";
-export type RunStatus = "queued" | "running" | "done" | "failed" | "blocked" | "stopped";
-
-export interface Tokens {
-  input: number;
-  output: number;
-  cacheRead: number;
-}
-
-export interface Phase {
-  key: PhaseKey;
-  label: string;
-  status: PhaseStatus;
-  // Short model name ("sonnet", "opus", ...) as shown on the dashboard.
-  model: string | null;
-  agent: string | null;
-  // Fix round this phase last ran in (1 = first pass).
-  round: number;
-  startedAt: string | null;
-  finishedAt: string | null;
-  summary: string | null;
-  tokens: Tokens | null;
-}
-
-export interface Check {
-  step: string;
-  result: "pass" | "fail" | "human";
-  evidence: string;
-}
-
-export interface WalkRound {
-  round: number;
-  // The attempt it belongs to; rounds of earlier attempts stay on the run.
-  iteration?: number;
-  pass: boolean;
-  checks: Check[];
-  issues: string[];
-}
-
-export interface Feedback {
-  at: string;
-  text: string;
-  // The attempt this request started.
-  iteration: number;
-}
-
-export interface Attempt {
-  iteration: number;
-  status: RunStatus;
-  outcome: Run["outcome"];
-  finishedAt: string | null;
-  prUrl: string | null;
-}
-
-export interface Run {
-  id: string;
-  title: string;
-  scope: string;
-  branch: string;
-  base: string;
-  // The commit the work is measured against, recorded by the host when it
-  // made the run's clone. Host checks use this, never the ref name above.
-  baseSha?: string | null;
-  // The commit the branch was on at the run's last fetch out of the sandbox.
-  // The steps checked that one, so only that one is pushed from the dashboard.
-  headSha?: string | null;
-  status: RunStatus;
-  // "ready": walkthrough passed. "needs_human": still failing after the last
-  // fix round, or nothing it could check. Null while running.
-  outcome: "ready" | "needs_human" | null;
-  startedAt: string;
-  finishedAt: string | null;
-  round: number;
-  maxRounds: number;
-  plan: string | null;
-  // Keys of the steps this attempt leaves out, picked by the lead.
-  skip?: string[];
-  // What no step has settled yet, over all attempts: see runFlow.
-  open?: { unreviewed: boolean; attention: string[] };
-  // The run's own copy: editing a workflow never changes a run that uses it.
-  workflow: Workflow;
-  rounds: WalkRound[];
-  phases: Phase[];
-  commits: { sha: string; subject: string }[];
-  files: { path: string; added: number; removed: number }[];
-  prUrl: string | null;
-  // Why auto PR did not push: a stable code the dashboard can act on
-  // ("sensitive_paths" shows "Push anyway"), plus the message.
-  prError: { code: string; message: string } | null;
-  // Dashboard path of the report page the reporter agent wrote.
-  artifactUrl: string | null;
-  // The walkthrough video with voice over, next to the report.
-  videoUrl?: string | null;
-  webVideoUrl?: string | null;
-  error: string | null;
-  // "Fix review comments" attempts push and merge by themselves.
-  ship?: { pr: number; prUrl: string; threadIds?: string[] } | null;
-  // The merge watcher's progress, written by the dashboard server.
-  merge?: { status: string; reason?: string | null; at: string; sha?: string } | null;
-  // 1 for the first attempt; each change request from the owner adds one.
-  iteration: number;
-  feedback: Feedback[];
-  history: Attempt[];
-  // Lets the dashboard tell a live run from one killed by OOM or a reboot,
-  // which skip every exit handler.
-  pid: number;
-}
+// The shapes live in types.mts; they are still exported from here for the
+// modules that have always imported them from the run state.
+export type { Attempt, Check, Feedback, Phase, PhaseKey, PhaseStatus, Run, RunStatus, Tokens, WalkRound, Workflow } from "./types.mts";
 
 const now = () => new Date().toISOString();
 
 export class RunState {
   private readonly file: string;
+  private readonly repoRoot: string;
   readonly run: Run;
   // Serialises writes so two quick updates cannot rename out of order.
   private queue: Promise<void> = Promise.resolve();
 
   constructor(
-    private readonly repoRoot: string,
+    repoRoot: string,
     init: {
       id: string;
       title: string;
@@ -148,6 +38,7 @@ export class RunState {
       carry?: Pick<Run, "iteration" | "feedback" | "history" | "commits" | "rounds" | "files" | "ship" | "plan" | "skip" | "open" | "artifactUrl">;
     },
   ) {
+    this.repoRoot = repoRoot;
     this.file = path.join(dataDir, "runs", `${init.id}.json`);
     this.run = {
       id: init.id,
@@ -167,7 +58,7 @@ export class RunState {
       workflow: init.workflow,
       plan: init.carry?.plan ?? null,
       rounds: init.carry?.rounds ?? [],
-      phases: initialPhases(init.workflow, init.carry?.skip) as Phase[],
+      phases: initialPhases(init.workflow, init.carry?.skip),
       commits: init.carry?.commits ?? [],
       files: init.carry?.files ?? [],
       prUrl: null,

@@ -3,13 +3,14 @@
 
 import { namedSteps } from "../public/workflow-rules.js";
 import { findModel } from "./models.mts";
+import type { OpenWork, Phase, Workflow } from "./types.mts";
 
 // An earlier attempt left code that works enough to build on. A blocked or
 // stopped first attempt left nothing.
-export const wasBuilt = ({ commits, history }) => (commits?.length ?? 0) > 0 && (history ?? []).some((h) => h.status === "done");
+export const wasBuilt = ({ commits, history }: { commits?: readonly unknown[]; history?: readonly { status: string }[] }): boolean => (commits?.length ?? 0) > 0 && (history ?? []).some((h) => h.status === "done");
 
 /** What an attempt left open. Runs from before this was saved get a careful guess. */
-export const openOf = (run) =>
+export const openOf = (run: { open?: OpenWork; status: string; commits?: readonly unknown[]; phases?: readonly { key: string; status: string }[] }): OpenWork =>
   run.open ?? {
     unreviewed: run.status !== "done" && (run.commits?.length ?? 0) > 0,
     attention: (run.phases ?? []).filter((p) => p.key.startsWith("custom") && p.status === "failed").map((p) => p.key),
@@ -19,10 +20,10 @@ export const openOf = (run) =>
  * The steps a new attempt leaves out, as keys. `wanted` names the steps it
  * needs; without it everything runs but a plan that is there already.
  */
-export function stepsToSkip(workflow, wanted, { built, plan }) {
+export function stepsToSkip(workflow: Pick<Workflow, "steps">, wanted: readonly string[] | null | undefined, { built, plan }: { built: boolean; plan?: string | null }): string[] {
   const steps = namedSteps(workflow.steps);
   if (!wanted) return built && plan ? steps.filter((s) => s.kind === "plan").map((s) => s.key) : [];
-  const keep = new Set();
+  const keep = new Set<string>();
   for (const name of wanted) {
     const word = name.trim().toLowerCase();
     // These two always run; naming them asks for nothing.
@@ -36,12 +37,13 @@ export function stepsToSkip(workflow, wanted, { built, plan }) {
   return steps.filter((s) => !keep.has(s.key)).map((s) => s.key);
 }
 
-export function initialPhases(workflow, skip = []) {
-  return [
+export function initialPhases(workflow: Pick<Workflow, "steps">, skip: readonly string[] = []): Phase[] {
+  const rows: { key: string; label: string; model?: string; agent?: string }[] = [
     { key: "setup", label: "Setup" },
     ...namedSteps(workflow.steps),
     { key: "pr", label: "Pull request" },
-  ].map(({ key, label, model, agent }) => ({
+  ];
+  return rows.map(({ key, label, model, agent }) => ({
     key,
     label,
     status: skip.includes(key) ? "skipped" : "pending",
@@ -58,7 +60,7 @@ export function initialPhases(workflow, skip = []) {
 // "[APP] ...", "[WEB] ...", "[BACKEND] ...", "[FULL STACK] ..." decide what
 // the walkthrough can check. Stage 1 only runs backend walkthroughs; app and
 // web steps are listed for a human.
-export function scopeOf(title) {
+export function scopeOf(title: string): string {
   const tag = (title.match(/^\[([^\]]+)\]/)?.[1] ?? "").toUpperCase().replace(/[\s_]+/g, " ");
   if (tag === "APP") return "app";
   if (tag === "WEB") return "web";
