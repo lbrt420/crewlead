@@ -950,6 +950,67 @@ button.step-card:active {
   background: color-mix(in srgb, var(--amber) 32%, transparent);
 }
 
+/* The files a held back push is about: the Changes rows, on amber. */
+.held-files {
+  margin: 0;
+  padding: var(--space-2) 0 0;
+  border-top: 1px solid color-mix(in srgb, var(--amber) 24%, transparent);
+  list-style: none;
+}
+
+.held-files > .file-item:nth-child(odd) > .file-toggle:not(:hover) {
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+}
+
+.held-files .file-toggle:hover {
+  background: color-mix(in srgb, var(--amber) 18%, transparent);
+}
+
+.held-files .file-toggle > .icon {
+  color: #e9a23b;
+}
+
+.held-files .patch {
+  max-height: min(60vh, 420px);
+  margin-bottom: var(--space-2);
+  border: 1px solid color-mix(in srgb, var(--amber) 22%, transparent);
+}
+
+.held-files .patch-note {
+  padding-inline: var(--space-2);
+  color: #cfe3de;
+}
+
+.file-tag[data-tone="warn"] {
+  background: color-mix(in srgb, var(--amber) 20%, transparent);
+  color: #f2c27a;
+}
+
+.held-more {
+  color: #cfe3de;
+  font-size: 13px;
+}
+
+.patch-retry {
+  min-height: 32px;
+  padding: 4px var(--space-2);
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: #f2c27a;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.patch-retry:hover {
+  background: color-mix(in srgb, var(--amber) 18%, transparent);
+}
+
+.patch-retry:active {
+  transform: translateY(1px);
+}
+
 .step[data-status="skipped"] .step-summary,
 .step[data-status="pending"] .step-summary {
   color: var(--rail-heading);

@@ -1,83 +1,13 @@
 // The Changes tab: what the agents changed, live while they write. The newest
 // edit follows them on top; every file in the list opens its own lines.
 
-import { h, icon, plural, renderInto, tabNote, text, timeLabel } from "/ui.js";
-
-const TIMEOUT_MS = 20_000;
-const LINES_MAX = 1500;
+import { h, plural, renderInto, tabNote, timeLabel } from "/ui.js";
+import { diffBar, diffNumbers, fileItem, getJson, patchStore, pathLabel, rebuild } from "/diff.js";
 
 const isActive = (run) => run.status === "running" || run.status === "queued";
 const isTestPath = (path) => /tests?\//.test(path) || /\.test\.[cm]?[jt]sx?$/.test(path) || /_test\.dart$/.test(path);
 
-function diffBar(added, removed) {
-  const total = added + removed;
-  const cells = 5;
-  const green = total ? Math.round((added / total) * cells) : 0;
-  const red = total ? cells - green : 0;
-  return h(
-    "span",
-    { class: "diff-bar", "aria-hidden": "true" },
-    Array.from({ length: cells }, (_, i) => h("i", { dataset: { kind: i < green ? "add" : i < green + red ? "del" : "none" } })),
-  );
-}
-
-function diffNumbers(added, removed) {
-  return h(
-    "span",
-    { class: "diff-numbers" },
-    h("span", { class: "diff-add" }, `+${added}`, h("span", { class: "sr-only" }, " lines added")),
-    h("span", { class: "diff-del" }, `\u2212${removed}`, h("span", { class: "sr-only" }, " lines removed")),
-  );
-}
-
 const sumFiles = (files) => files.reduce((t, f) => ({ added: t.added + f.added, removed: t.removed + f.removed }), { added: 0, removed: 0 });
-
-function pathLabel(path) {
-  const slash = path.lastIndexOf("/");
-  return h("span", { class: "file-path", title: path }, slash >= 0 ? h("span", { class: "file-dir" }, path.slice(0, slash + 1)) : null, h("span", { class: "file-name" }, path.slice(slash + 1)));
-}
-
-// Unified diff to rows. Everything before the first @@ repeats the file name.
-export function parsePatch(patch) {
-  const rows = [];
-  let old = 0;
-  let now = 0;
-  let inside = false;
-  for (const line of patch.replace(/\n$/, "").split("\n")) {
-    const head = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@ ?(.*)$/.exec(line);
-    if (head) {
-      inside = true;
-      old = Number(head[1]);
-      now = Number(head[2]);
-      rows.push({ kind: "gap", text: head[3] });
-    } else if (inside && line[0] === "+") rows.push({ kind: "add", at: now++, text: line.slice(1) });
-    else if (inside && line[0] === "-") rows.push({ kind: "del", at: old++, text: line.slice(1) });
-    else if (inside && line[0] === " ") {
-      rows.push({ kind: "same", at: now++, text: line.slice(1) });
-      old++;
-    }
-  }
-  return rows;
-}
-
-const MARK = { add: "+", del: "\u2212", same: " " };
-const SAID = { add: "added ", del: "removed " };
-
-// `before`: the lines this box showed last time, to light up what is new.
-function patchRows(rows, before) {
-  return rows.slice(0, LINES_MAX).map((r) =>
-    r.kind === "gap"
-      ? h("div", { class: "patch-gap" }, r.text || "\u00b7\u00b7\u00b7")
-      : h(
-          "div",
-          { class: "patch-line", dataset: { kind: r.kind, fresh: before && r.kind !== "same" && !before.has(r.kind + r.text) ? "true" : null } },
-          h("span", { class: "patch-at", "aria-hidden": "true" }, String(r.at)),
-          h("span", { class: "patch-mark", "aria-hidden": "true" }, MARK[r.kind]),
-          SAID[r.kind] ? h("span", { class: "sr-only" }, SAID[r.kind]) : null,
-          h("code", null, r.text || " "),
-        ),
-  );
-}
 
 export function setupChanges({ panel, onCount }) {
   const dom = { totals: h("div"), latest: h("section", { class: "latest", "aria-label": "Newest edit", hidden: true }), list: h("ul", { class: "files", "aria-label": "Changed files" }), rest: h("div") };
@@ -94,9 +24,7 @@ export function setupChanges({ panel, onCount }) {
   let readAs = null;
   let latestPath = null;
   const opened = new Set();
-  // path → { stamp, rows, cut, before, error, failed }
-  const patches = new Map();
-  const loading = new Set();
+  const patches = patchStore(() => paint());
 
   const stateOf = (r) => `${r.id}@${r.startedAt}:${r.status}:${r.commits.length}`;
   const stampOf = (f) => `${f.added}:${f.removed}:${f.editedAt}`;
@@ -105,26 +33,17 @@ export function setupChanges({ panel, onCount }) {
   const newest = () => (seen?.live ? seen.files.reduce((a, f) => (f.editedAt && !f.binary && f.editedAt > (a?.editedAt ?? "") ? f : a), null) : null);
   const readable = () => allowed && Boolean(seen?.files.length);
 
-  async function get(url) {
-    const res = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(TIMEOUT_MS) }).catch(() => null);
-    if (!res) throw new Error("No answer from the dashboard server.");
-    const body = await res.json().catch(() => null);
-    if (!res.ok) throw Object.assign(new Error(text(body?.message) ?? `The server refused it (${res.status}).`), { code: body?.error });
-    return body;
-  }
-
   async function poll() {
     if (!run || !allowed || busy || panel.hidden || !panel.offsetParent) return;
     // Lines that failed to load get their next try here, never sooner.
-    const failed = [...patches.values()].filter((p) => p.failed);
-    for (const p of failed) p.failed = false;
+    const retried = patches.retryFailed();
     const state = stateOf(run);
-    if (failed.length) paint();
+    if (retried) paint();
     if (!isActive(run) && readAs === state) return;
     busy = true;
     const mine = visit;
     try {
-      const got = await get(`/api/runs/${encodeURIComponent(run.id)}/changes`);
+      const got = await getJson(`/api/runs/${encodeURIComponent(run.id)}/changes`);
       if (mine !== visit) return;
       seen = got;
       problem = null;
@@ -141,47 +60,8 @@ export function setupChanges({ panel, onCount }) {
     onCount();
   }
 
-  async function load(file) {
-    const stamp = stampOf(file);
-    const known = patches.get(file.path);
-    if (known?.failed || known?.stamp === stamp || loading.has(file.path)) return;
-    loading.add(file.path);
-    const mine = visit;
-    let next;
-    try {
-      const got = await get(`/api/runs/${encodeURIComponent(run.id)}/changes/file?path=${encodeURIComponent(file.path)}`);
-      next = { stamp, rows: parsePatch(got.patch), cut: got.cut, before: known?.rows ? new Set(known.rows.map((r) => r.kind + r.text)) : null, error: null };
-    } catch (err) {
-      next = { ...(known ?? { rows: null }), stamp: null, error: err.message, failed: true };
-    }
-    if (mine !== visit) return;
-    loading.delete(file.path);
-    patches.set(file.path, next);
-    paint();
-  }
-
-  function patchBox(file) {
-    const p = patches.get(file.path);
-    if (file.binary) return h("p", { class: "patch-note" }, "Not a text file.");
-    if (!p?.rows) return h("p", { class: "patch-note" }, p?.error ?? "Loading the lines");
-    if (!p.rows.length) return h("p", { class: "patch-note" }, "No lines to show.");
-    const cut = p.cut || p.rows.length > LINES_MAX;
-    return [
-      h("div", { class: "patch", tabindex: "0", role: "region", "aria-label": `Changes in ${file.path}`, dataset: { focusKey: `patch:${file.path}`, path: file.path } }, h("div", { class: "patch-rows" }, patchRows(p.rows, p.before))),
-      cut ? h("p", { class: "patch-note" }, "Only the first part is shown. This file changed a lot.") : null,
-    ];
-  }
-
-  // A rebuilt box starts at its top; put it back where the reader was.
-  function rebuild(holder, signature, build) {
-    const at = new Map([...holder.querySelectorAll(".patch")].map((el) => [el.dataset.path, [el.scrollTop, el.scrollLeft]]));
-    if (!renderInto(holder, signature, build)) return false;
-    for (const el of holder.querySelectorAll(".patch")) {
-      const was = at.get(el.dataset.path);
-      if (was) [el.scrollTop, el.scrollLeft] = was;
-    }
-    return true;
-  }
+  const load = (file) => patches.load(run.id, file, stampOf(file));
+  const patchBox = (file) => patches.box(file);
 
   function paintLatest() {
     const reading = dom.latest.matches(":hover, :focus-within");
@@ -192,7 +72,7 @@ export function setupChanges({ panel, onCount }) {
     if (!file) return;
     void load(file);
     const p = patches.get(file.path);
-    const drawn = rebuild(dom.latest, JSON.stringify([file, p?.stamp, p?.error]), () => [
+    const drawn = rebuild(dom.latest, JSON.stringify([file, patches.sign(file.path)]), () => [
       h("header", { class: "latest-head" }, h("span", { class: "latest-dot", "aria-hidden": "true" }), h("h3", null, "Newest edit"), timeLabel("relative", file.editedAt, "latest-time"), diffNumbers(file.added, file.removed), pathLabel(file.path)),
       patchBox(file),
     ]);
@@ -203,16 +83,11 @@ export function setupChanges({ panel, onCount }) {
     if (row) box.scrollTop = Math.max(0, row.offsetTop - 48);
   }
 
-  function fileRow(file) {
+  function fileRow(file, index) {
     const open = opened.has(file.path);
     const parts = [diffBar(file.added, file.removed), pathLabel(file.path), isTestPath(file.path) ? h("span", { class: "file-tag" }, "test") : null, diffNumbers(file.added, file.removed)];
     if (!readable()) return h("li", { class: "file" }, parts);
-    return h(
-      "li",
-      { class: "file-item" },
-      h("button", { class: "file file-toggle", type: "button", "aria-expanded": String(open), dataset: { focusKey: `file:${file.path}` }, onclick: () => toggle(file.path) }, icon("chevron"), parts),
-      open ? patchBox(file) : null,
-    );
+    return fileItem({ file, open, tag: isTestPath(file.path) ? { label: "test" } : null, panelId: `changes-lines-${index}`, onToggle: () => toggle(file.path), body: patchBox(file) });
   }
 
   function toggle(path) {
@@ -252,7 +127,7 @@ export function setupChanges({ panel, onCount }) {
     paintLatest();
     const shown = [...code, ...tests];
     for (const f of shown) if (readable() && opened.has(f.path) && !f.binary) void load(f);
-    rebuild(dom.list, JSON.stringify([readable(), shown.map((f) => [f.path, f.added, f.removed, opened.has(f.path) && [patches.get(f.path)?.stamp, patches.get(f.path)?.error]])]), () => shown.map(fileRow));
+    rebuild(dom.list, JSON.stringify([readable(), shown.map((f) => [f.path, f.added, f.removed, opened.has(f.path) && patches.sign(f.path)])]), () => shown.map(fileRow));
     renderInto(dom.rest, JSON.stringify(run.commits), () =>
       run.commits.length
         ? h(
@@ -275,8 +150,7 @@ export function setupChanges({ panel, onCount }) {
         problem = null;
         readAs = null;
         opened.clear();
-        patches.clear();
-        loading.clear();
+        patches.reset();
       }
       run = nextRun;
       allowed = canRead;

@@ -19,6 +19,7 @@ import { baseRef, branchFor, config, configDir, configText, dataDir, demo, issue
 import { leadCheckout } from "../chat/checkout.mts";
 import { demoLead } from "../chat/demo.mts";
 import { demoChanges } from "./demo-changes.mts";
+import { demoClock } from "./demo-clock.mts";
 import { ChangesError, RunChanges } from "./changes.mts";
 import { LeadEngine } from "../chat/engine.mts";
 import { ChatError, ChatService } from "../chat/service.mts";
@@ -71,6 +72,10 @@ const MIME: Record<string, string> = {
   ".mp4": "video/mp4",
 };
 
+// Everything read from the demo's sample files passes through here, so their
+// fixed dates are served as recent ones. Real data is never touched.
+const sampleDates: <T>(value: T) => T = demo ? demoClock(dataDir) : (value) => value;
+
 async function listRuns(): Promise<RunRecord[]> {
   const files = await readdir(runsDir).catch((): string[] => []);
   const runs = await Promise.all(
@@ -84,7 +89,7 @@ async function listRuns(): Promise<RunRecord[]> {
   return runs
     .filter((r) => r !== null)
     // Fixture runs are frozen in time; only real runs get the liveness check.
-    .map((r) => (demo ? r : effectiveRun(r)))
+    .map((r) => (demo ? sampleDates(r) : effectiveRun(r)))
     .sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
 }
 
@@ -114,7 +119,7 @@ async function readEvents(issueId: string, after: number): Promise<{ next: numbe
         // A torn line from a crash; skip it.
       }
     }
-    return { next: lines.length, reset, events };
+    return { next: lines.length, reset, events: sampleDates(events) };
   } finally {
     await handle.close();
   }
@@ -133,7 +138,7 @@ async function readLogTail(issueId: string, agent: string): Promise<string | nul
     let text = buf.toString("utf8");
     // Drop the partial first line so the tail starts on a clean line.
     if (size > length) text = text.slice(text.indexOf("\n") + 1);
-    return text;
+    return sampleDates(text);
   } finally {
     await handle.close();
   }
@@ -497,7 +502,7 @@ async function currentRunners(): Promise<RunnerList> {
 
 async function demoIssues(): Promise<IssueSummary[]> {
   const all: unknown = JSON.parse(await readFile(path.join(dataDir, "issues.json"), "utf8"));
-  return (Array.isArray(all) ? all : []).filter(isIssueSummary);
+  return sampleDates((Array.isArray(all) ? all : []).filter(isIssueSummary));
 }
 
 const toolDeps: ToolDeps = {
@@ -635,7 +640,12 @@ const server = createServer(async (req, res) => {
       const allowSensitive = body.allowSensitive === true;
       if (demo) {
         if (issueId.endsWith("-998") && !allowSensitive) {
-          return send(res, 409, { error: "sensitive_paths", message: "The branch changes files that run in CI or build tooling: .github/workflows/ci.yml, package.json. Read the diff first." });
+          return send(res, 409, {
+            error: "sensitive_paths",
+            message: "The branch changes files that run in CI or build tooling: .github/workflows/ci.yml, package.json. Read the diff first.",
+            files: [{ path: ".github/workflows/ci.yml", reason: "CI" }, { path: "package.json", reason: "packages" }],
+            filesTotal: 2,
+          });
         }
         if (issueId.endsWith("-999")) return send(res, 502, { error: "push_failed", message: "git push failed: rejected" });
         return send(res, 200, { prUrl: `https://github.com/${config.github}/pull/${issueId.split("-")[1]}` });
@@ -875,7 +885,9 @@ const server = createServer(async (req, res) => {
     return serveStatic(res, url.pathname);
   } catch (err) {
     if (err instanceof LaunchError || err instanceof ChatError || err instanceof WorkflowError || err instanceof PrError || err instanceof ChangesError || err instanceof ReviewError) {
-      return send(res, err.status, { error: err.code, message: err.message });
+      // A held back push names its files as data: the page lists them with their diffs.
+      const held = err instanceof PrError && err.files ? { files: err.files, filesTotal: err.filesTotal } : {};
+      return send(res, err.status, { error: err.code, message: err.message, ...held });
     }
     console.error(err);
     send(res, 500, { error: "internal" });

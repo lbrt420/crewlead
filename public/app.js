@@ -11,6 +11,8 @@ import { setupSettings } from "/settings.js";
 import { setupAlerts } from "/alerts.js";
 import { setupAutoHideHeader } from "/chrome.js";
 import { setupPairing } from "/pairing.js";
+import { rebuild } from "/diff.js";
+import { setupHeldFiles } from "/held-files.js";
 import {
   ICONS,
   count,
@@ -255,6 +257,15 @@ function normalizeFile(raw) {
   return { path: raw.path, added: count(raw.added) ?? 0, removed: count(raw.removed) ?? 0 };
 }
 
+// The files a refused push named, with why each was flagged. Older answers
+// and run files only have the sentence.
+function normalizeHeld(raw) {
+  const files = (Array.isArray(raw?.files) ? raw.files : [])
+    .filter((f) => f && typeof f === "object" && text(f.path))
+    .map((f) => ({ path: f.path, reason: text(f.reason) }));
+  return files.length ? { files, total: Math.max(count(raw.filesTotal) ?? 0, files.length) } : null;
+}
+
 function normalizeRun(raw) {
   if (!raw || typeof raw !== "object") return null;
   const id = text(raw.id);
@@ -302,7 +313,7 @@ function normalizeRun(raw) {
     files: Array.isArray(raw.files) ? raw.files.map(normalizeFile).filter(Boolean) : [],
     prError:
       raw.prError && typeof raw.prError === "object" && text(raw.prError.code)
-        ? { code: raw.prError.code, message: text(raw.prError.message) }
+        ? { code: raw.prError.code, message: text(raw.prError.message), held: normalizeHeld(raw.prError) }
         : null,
   };
 }
@@ -650,7 +661,7 @@ function canOpenPr(run) {
 }
 
 function prAction(id) {
-  return state.prActions[id] ?? { stage: "idle", error: null, sensitive: null, startedAt: null };
+  return state.prActions[id] ?? { stage: "idle", error: null, sensitive: null, held: null, attempt: null, startedAt: null };
 }
 
 function setPrAction(id, patch, focusKey) {
@@ -680,11 +691,29 @@ function autoPrHeldBack(run) {
   return fromPhase?.status === "failed" && SENSITIVE_SUMMARY.test(fromPhase.summary ?? "") ? fromPhase.summary : null;
 }
 
-function sensitiveNote(run) {
-  return autoPrHeldBack(run) ?? prAction(run.id).sensitive;
+// A refusal is about the commits it looked at. Once the run went on, its
+// sentence and file list say nothing about what "Push anyway" would send.
+const attemptOf = (run) => `${run.startedAt}:${run.iteration}:${run.commits.length}`;
+
+function refusedHere(run) {
+  const act = prAction(run.id);
+  return act.attempt === attemptOf(run) ? act : null;
 }
 
+function sensitiveNote(run) {
+  return autoPrHeldBack(run) ?? refusedHere(run)?.sensitive ?? null;
+}
+
+// The files behind that refusal, when the server sent them as a list.
+function heldBack(run) {
+  return autoPrHeldBack(run) ? (run.prError?.held ?? null) : (refusedHere(run)?.held ?? null);
+}
+
+const heldList = setupHeldFiles({ onChange: () => render(), focus: focusInPipeline });
+
 const SENSITIVE_FALLBACK = "The branch changes files that run in CI or build tooling. Read the diff first.";
+// The rows under it name the files, so the sentence does not repeat them.
+const SENSITIVE_LISTED = "The branch changes files that run in CI, in builds or steer later agents. Read them before you push.";
 
 const PR_ERRORS = {
   forbidden: "This login is not allowed to push.",
@@ -718,7 +747,7 @@ async function sendPr(run, allowSensitive) {
     else {
       const code = text(body?.error);
       const message = text(body?.message)?.trim() ?? PR_ERRORS[code] ?? `The server refused the push (${res.status}).`;
-      outcome = code === "sensitive_paths" ? { sensitive: message } : { error: message };
+      outcome = code === "sensitive_paths" ? { sensitive: message, held: normalizeHeld(body) } : { error: message };
     }
   } catch {
     // The push may have landed before the connection dropped.
@@ -728,7 +757,13 @@ async function sendPr(run, allowSensitive) {
   if (outcome.sensitive || outcome.error) {
     setPrAction(
       run.id,
-      { stage: "idle", error: outcome.error ?? null, sensitive: outcome.sensitive ?? prAction(run.id).sensitive },
+      {
+        stage: "idle",
+        error: outcome.error ?? null,
+        sensitive: outcome.sensitive ?? prAction(run.id).sensitive,
+        held: outcome.sensitive ? outcome.held : prAction(run.id).held,
+        attempt: outcome.sensitive ? attemptOf(run) : prAction(run.id).attempt,
+      },
       `pr-open:${run.id}`,
     );
     if (outcome.error === PR_NO_ANSWER) pollRuns();
@@ -752,6 +787,7 @@ function renderPrAction(run) {
   if (!canOpenPr(run)) return null;
   const act = prAction(run.id);
   const sensitive = sensitiveNote(run);
+  const held = sensitive ? heldBack(run) : null;
   const base = run.base ? run.base.replace(/^origin\//, "") : null;
   const branch = run.branch ?? "the branch";
 
@@ -809,7 +845,8 @@ function renderPrAction(run) {
   return h(
     "div",
     { class: "pr-action", dataset: { tone: sensitive ? "warn" : "neutral" } },
-    sensitive ? h("p", { class: "pr-warning" }, icon("alert"), h("span", null, sensitive)) : null,
+    sensitive ? h("p", { class: "pr-warning" }, icon("alert"), h("span", null, held ? SENSITIVE_LISTED : sensitive)) : null,
+    held ? heldList.view(run, held) : null,
     // Always in the tree: a live region only speaks when its text changes.
     h("p", { class: "pr-error", role: "alert" }, act.error ?? ""),
     h(
@@ -1252,6 +1289,8 @@ function renderPipeline() {
   }
 
   const activeLogKey = logPhase(run)?.key ?? null;
+  const held = run && canOpenPr(run) && sensitiveNote(run) ? heldBack(run) : null;
+  if (held) heldList.sync(run, held);
   const signature = JSON.stringify([
     mode,
     run,
@@ -1262,9 +1301,13 @@ function renderPipeline() {
     run ? stopAction(run.id) : null,
     // Without this the header never shows "Reading comments" or why it was refused.
     run ? (state.reviewFix[run.id] ?? null) : null,
+    // Which flagged files are open and how far their lines have loaded: left
+    // out, an opened row would stay shut until something else changed.
+    held ? heldList.signature(run, held) : null,
     state.expanded,
   ]);
-  renderInto(dom.pipelineBody, signature, () => {
+  // Keeps the place inside an open diff when another one loads.
+  rebuild(dom.pipelineBody, signature, () => {
     if (mode === "loading") return skeletonRows(4, "skeleton-step");
     if (mode === "unreachable") {
       return emptyState({

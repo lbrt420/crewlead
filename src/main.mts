@@ -29,7 +29,7 @@ import { runFlow } from "./flow.mts";
 import { findModel } from "./models.mts";
 import { scopeOf, wasBuilt } from "./pipeline.mts";
 import { WorkflowStore } from "./workflows.mts";
-import { pushAndOpenPr } from "./pr.mts";
+import { PrError, pushAndOpenPr } from "./pr.mts";
 import { readSettings } from "./settings.mts";
 import { EventLog, Notes, notesBlock } from "./lib/events.mts";
 import { serviceNames, startServices, stopServicesSync, type RunServices } from "./lib/services.mts";
@@ -712,7 +712,8 @@ try {
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          await state.set("prError", { code: (err as { code?: string }).code ?? "pr_failed", message });
+          // A held back push keeps its file list, so the dashboard can show each diff.
+          await state.set("prError", err instanceof PrError ? err.problem() : { code: "pr_failed", message });
           await finishPhase("pr", "failed", message);
         }
       } else {

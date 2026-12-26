@@ -233,9 +233,19 @@ export interface MergeState {
   sha?: string;
 }
 
+/** A changed file the push guard held back, and why in a few words. */
+export interface FlaggedFile {
+  path: string;
+  reason: string | null;
+}
+
 export interface PrProblem {
   code: string;
   message: string;
+  // Only with "sensitive_paths", and not on runs from before the list was kept.
+  files?: FlaggedFile[];
+  // How many were flagged in all: `files` stops at a limit.
+  filesTotal?: number;
 }
 
 /**

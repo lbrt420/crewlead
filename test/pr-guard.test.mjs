@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { guardDiffArgs, isSensitivePath, parseRawDiff, pushAndOpenPr, pushArgs, riskyChanges } from "../src/pr.mts";
+import { FLAGGED_MAX, guardDiffArgs, isSensitivePath, parseRawDiff, PrError, pushAndOpenPr, pushArgs, riskyChanges, riskyFiles, sensitiveReason } from "../src/pr.mts";
 
 const BRANCH = "agent/demo-1";
 const who = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
@@ -72,6 +72,45 @@ test("a rename out of a guarded folder, a new symlink and a submodule are all ca
   assert.deepEqual(riskyChanges(typeChange), ["notes.txt (new symlink)", "vendor/moved (submodule)"]);
 });
 
+test("each held back file comes as data too, with why it was flagged", () => {
+  const reasons = {
+    ".github/workflows/ci.yml": "CI", "codemagic.yaml": "CI", "CLAUDE.md": "agent instructions", "docs/AGENTS.md": "agent instructions", ".claude/settings.json": "agent settings",
+    "package-lock.json": "lockfile", "pubspec.lock": "lockfile", "ios/Podfile.lock": "lockfile", "package.json": "packages", "pubspec.yaml": "packages", "Gemfile": "packages",
+    ".env.production": "environment file", "Dockerfile": "container", "android/build.gradle": "phone build", "scripts/deploy.sh": "script", "vitest.config.mts": "build config",
+  };
+  for (const [file, reason] of Object.entries(reasons)) assert.equal(sensitiveReason(file), reason, file);
+  assert.equal(sensitiveReason("src/index.ts"), null);
+
+  const entries = parseRawDiff([
+    `:100644 100644 ${A} ${B} M`, "CLAUDE.md",
+    `:100644 100644 ${A} ${B} M`, "package-lock.json",
+    `:000000 120000 ${Z} ${A} A`, "assets/key.pem",
+    // Flagged twice: one row, both reasons.
+    `:000000 120000 ${Z} ${A} A`, "scripts/run.sh",
+    `:000000 160000 ${Z} ${A} A`, "vendor/lib",
+    `:100644 100644 ${A} ${B} M`, "src/a.js",
+    "",
+  ].join("\0"));
+  assert.deepEqual(riskyFiles(entries), [
+    { path: "CLAUDE.md", reason: "agent instructions" },
+    { path: "package-lock.json", reason: "lockfile" },
+    { path: "assets/key.pem", reason: "new symlink" },
+    { path: "scripts/run.sh", reason: "script, new symlink" },
+    { path: "vendor/lib", reason: "submodule" },
+  ]);
+  // The sentence still names the same things as before.
+  assert.deepEqual(riskyChanges(entries), ["CLAUDE.md", "package-lock.json", "assets/key.pem (new symlink)", "scripts/run.sh", "scripts/run.sh (new symlink)", "vendor/lib (submodule)"]);
+});
+
+test("the error keeps a bounded file list, and only a held back push has one", () => {
+  const many = Array.from({ length: FLAGGED_MAX + 5 }, (_, i) => ({ path: `scripts/${i}.sh`, reason: "script" }));
+  const held = new PrError(409, "sensitive_paths", "Read the diff first.", many);
+  assert.equal(held.files.length, FLAGGED_MAX);
+  assert.equal(held.filesTotal, FLAGGED_MAX + 5);
+  assert.deepEqual(held.problem(), { code: "sensitive_paths", message: "Read the diff first.", files: many.slice(0, FLAGGED_MAX), filesTotal: FLAGGED_MAX + 5 });
+  assert.deepEqual(new PrError(502, "push_failed", "git push failed").problem(), { code: "push_failed", message: "git push failed" });
+});
+
 test("CI of other hosts and build entry points are sensitive wherever they sit", () => {
   const sensitive = [
     "codemagic.yaml", "app/codemagic.yml", ".gitlab-ci.yml", ".circleci/config.yml", ".buildkite/pipeline.yml", "Jenkinsfile", "ci/Jenkinsfile.release",
@@ -136,6 +175,8 @@ test("a moved workflow file, a lockfile and a symlink hold the automatic push ba
   await assert.rejects(pushAndOpenPr({ repoRoot, run }), (err) => {
     assert.equal(err.code, "sensitive_paths");
     for (const name of [".github/workflows/ci.yml", "package-lock.json", "host (new symlink)"]) assert.ok(err.message.includes(name), name);
+    assert.deepEqual(err.files, [{ path: ".github/workflows/ci.yml", reason: "CI" }, { path: "host", reason: "new symlink" }, { path: "package-lock.json", reason: "lockfile" }]);
+    assert.equal(err.filesTotal, 3);
     return true;
   });
   assert.deepEqual(pushed(), ["refs/heads/main"]);

@@ -7,18 +7,33 @@ import { promisify } from "node:util";
 import { branchRe, config } from "./config.mts";
 import { failureText } from "./lib/guards.mts";
 import { gitReason, isSha, safeGit } from "./lib/safe-git.mts";
-import type { RunRecord } from "./types.mts";
+import type { FlaggedFile, PrProblem, RunRecord } from "./types.mts";
 
 const exec = promisify(execFile);
 const BASE = config.baseBranch;
 
+// A run file and every poll carry the list, so it has an end.
+export const FLAGGED_MAX = 50;
+
 export class PrError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  /** Only on "sensitive_paths": the files held back, at most FLAGGED_MAX of them. */
+  files?: FlaggedFile[];
+  filesTotal?: number;
+  constructor(status: number, code: string, message: string, files?: FlaggedFile[]) {
     super(message);
     this.status = status;
     this.code = code;
+    if (files) {
+      this.files = files.slice(0, FLAGGED_MAX);
+      this.filesTotal = files.length;
+    }
+  }
+
+  /** What a run file and the dashboard keep of it. */
+  problem(): PrProblem {
+    return { code: this.code, message: this.message, ...(this.files ? { files: this.files, filesTotal: this.filesTotal } : {}) };
   }
 }
 
@@ -96,55 +111,55 @@ ${notes}
 // runs on the owner's computer, before any human has read the diff. They
 // never go out automatically and need an explicit "push anyway".
 // Only the automatic push is held back: the owner can always push by hand.
-const BUILT_IN_SENSITIVE = [
-  // CI, hooks, editor and agent settings
-  /^\.github\//,
-  /^\.sandcastle\//,
-  /(^|\/)\.claude\//,
-  /(^|\/)\.mcp\.json$/,
-  /(^|\/)(CLAUDE|AGENTS)\.md$/,
-  /(^|\/)\.husky\//,
-  /(^|\/)\.vscode\//,
-  /(^|\/)\.git(attributes|modules)$/,
-  /(^|\/)\.env(\.[^/]*)?$/,
-  // Containers
-  /(^|\/)Dockerfile[^/]*$/,
-  /(^|\/)[^/]*\.dockerfile$/i,
-  /^docker\//,
-  /(^|\/)(docker-)?compose(\.[^/]*)?\.ya?ml$/,
-  // Packages and their lockfiles
-  /(^|\/)package\.json$/,
-  /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|pnpm-workspace\.yaml)$/,
-  /(^|\/)\.(npmrc|yarnrc|yarnrc\.yml|pnpmfile\.cjs)$/,
-  /(^|\/)pubspec\.(yaml|lock)$/,
-  // CI of other hosts: each of these runs on a push, with that host's secrets
-  /(^|\/)codemagic\.ya?ml$/,
-  /(^|\/)\.gitlab-ci\.ya?ml$/,
-  /(^|\/)\.circleci\//,
-  /(^|\/)\.buildkite\//,
-  /(^|\/)Jenkinsfile(\.[^/]*)?$/,
-  /(^|\/)(azure|bitbucket)-pipelines\.ya?ml$/,
-  // Phone builds
-  /(^|\/)android\/.*\.(gradle|kts|properties)$/,
-  /(^|\/)ios\/.*\.xcconfig$/,
-  /(^|\/)Podfile(\.lock)?$/,
-  // Gradle, its wrapper (a script plus a jar that every build runs) and the
-  // Ruby tools of a release lane, wherever a project keeps them
-  /\.gradle(\.kts)?$/,
-  /(^|\/)gradlew(\.bat)?$/,
-  /(^|\/)gradle\/wrapper\//,
-  /(^|\/)fastlane\//,
-  /(^|\/)Gemfile(\.lock)?$/,
-  /\.(xcodeproj|xcworkspace)\//,
+const BUILT_IN_SENSITIVE: [reason: string, patterns: RegExp[]][] = [
+  // Each of these runs on a push, with that host's secrets
+  ["CI", [
+    /^\.github\//,
+    /(^|\/)codemagic\.ya?ml$/,
+    /(^|\/)\.gitlab-ci\.ya?ml$/,
+    /(^|\/)\.circleci\//,
+    /(^|\/)\.buildkite\//,
+    /(^|\/)Jenkinsfile(\.[^/]*)?$/,
+    /(^|\/)(azure|bitbucket)-pipelines\.ya?ml$/,
+  ]],
+  ["agent instructions", [/(^|\/)(CLAUDE|AGENTS)\.md$/]],
+  ["agent settings", [/^\.sandcastle\//, /(^|\/)\.claude\//, /(^|\/)\.mcp\.json$/]],
+  ["git hooks", [/(^|\/)\.husky\//]],
+  ["editor settings", [/(^|\/)\.vscode\//]],
+  ["git settings", [/(^|\/)\.git(attributes|modules)$/]],
+  ["environment file", [/(^|\/)\.env(\.[^/]*)?$/]],
+  ["container", [/(^|\/)Dockerfile[^/]*$/, /(^|\/)[^/]*\.dockerfile$/i, /^docker\//, /(^|\/)(docker-)?compose(\.[^/]*)?\.ya?ml$/]],
+  ["lockfile", [/(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$/, /(^|\/)pubspec\.lock$/, /(^|\/)(Podfile|Gemfile)\.lock$/]],
+  ["packages", [
+    /(^|\/)package\.json$/,
+    /(^|\/)pnpm-workspace\.yaml$/,
+    /(^|\/)\.(npmrc|yarnrc|yarnrc\.yml|pnpmfile\.cjs)$/,
+    /(^|\/)pubspec\.yaml$/,
+    // The Ruby tools of a release lane
+    /(^|\/)(Podfile|Gemfile)$/,
+  ]],
+  // Gradle and its wrapper (a script plus a jar that every build runs),
+  // wherever a project keeps them
+  ["phone build", [
+    /(^|\/)android\/.*\.(gradle|kts|properties)$/,
+    /(^|\/)ios\/.*\.xcconfig$/,
+    /\.gradle(\.kts)?$/,
+    /(^|\/)gradlew(\.bat)?$/,
+    /(^|\/)gradle\/wrapper\//,
+    /(^|\/)fastlane\//,
+    /\.(xcodeproj|xcworkspace)\//,
+  ]],
   // Scripts and tool config that run at build, test or install time
-  /\.(sh|bash|zsh|ps1|bat|cmd)$/i,
-  /(^|\/)[^/]*\.config\.(js|ts|mjs|cjs|mts|cts)$/,
-  /(^|\/)Makefile$/,
+  ["script", [/\.(sh|bash|zsh|ps1|bat|cmd)$/i]],
+  ["build config", [/(^|\/)[^/]*\.config\.(js|ts|mjs|cjs|mts|cts)$/, /(^|\/)Makefile$/]],
 ];
 
-const SENSITIVE = [...config.sensitivePaths.map((p) => new RegExp(p)), ...BUILT_IN_SENSITIVE];
+const SENSITIVE: [reason: string, patterns: RegExp[]][] = [["your own rule", config.sensitivePaths.map((p) => new RegExp(p))], ...BUILT_IN_SENSITIVE];
 
-export const isSensitivePath = (file: string): boolean => SENSITIVE.some((re) => re.test(file));
+/** Why a path is held back, in two or three words for the dashboard; null when it is not. */
+export const sensitiveReason = (file: string): string | null => SENSITIVE.find(([, patterns]) => patterns.some((re) => re.test(file)))?.[0] ?? null;
+
+export const isSensitivePath = (file: string): boolean => sensitiveReason(file) !== null;
 
 const LINK_MODE = "120000";
 const SUBMODULE_MODE = "160000";
@@ -178,19 +193,34 @@ export function parseRawDiff(raw: string): RawDiffEntry[] {
   return entries;
 }
 
-/** The changed paths the owner must read before they are pushed. */
-export function riskyChanges(entries: RawDiffEntry[]): string[] {
-  const found = new Set<string>();
+// `note`: the reason belongs in the sentence too, a path alone would not say it.
+function flagged(entries: RawDiffEntry[]): { path: string; reason: string; note: boolean }[] {
+  const found: { path: string; reason: string; note: boolean }[] = [];
   for (const e of entries) {
-    for (const file of e.paths) if (isSensitivePath(file)) found.add(file);
+    for (const file of e.paths) {
+      const reason = sensitiveReason(file);
+      if (reason) found.push({ path: file, reason, note: false });
+    }
     // A link can point a build or a later agent at any file on the machine
     // that checks the branch out; a submodule pulls in code nobody reviewed.
     const last = e.paths[e.paths.length - 1];
     // Also a link that was one before: only where it points has changed.
-    if (e.newMode === LINK_MODE) found.add(`${last} (${e.oldMode === LINK_MODE ? "symlink with a new target" : "new symlink"})`);
-    if (e.newMode === SUBMODULE_MODE) found.add(`${last} (submodule)`);
+    if (e.newMode === LINK_MODE) found.push({ path: last, reason: e.oldMode === LINK_MODE ? "symlink with a new target" : "new symlink", note: true });
+    if (e.newMode === SUBMODULE_MODE) found.push({ path: last, reason: "submodule", note: true });
   }
-  return [...found];
+  return found;
+}
+
+/** The changed paths the owner must read before they are pushed. */
+export function riskyChanges(entries: RawDiffEntry[]): string[] {
+  return [...new Set(flagged(entries).map((f) => (f.note ? `${f.path} (${f.reason})` : f.path)))];
+}
+
+/** The same paths as data, one entry per path, for the dashboard to list. */
+export function riskyFiles(entries: RawDiffEntry[]): FlaggedFile[] {
+  const reasons = new Map<string, Set<string>>();
+  for (const f of flagged(entries)) reasons.set(f.path, (reasons.get(f.path) ?? new Set()).add(f.reason));
+  return [...reasons].map(([path, why]) => ({ path, reason: [...why].join(", ") }));
 }
 
 // The commit the branch is compared against. It is the one the host recorded
@@ -228,10 +258,11 @@ export function guardDiffArgs(base: string, tip: string): string[] {
   ];
 }
 
-async function sensitivePaths(repoRoot: string, run: RunRecord, tip: string): Promise<string[]> {
+async function sensitivePaths(repoRoot: string, run: RunRecord, tip: string): Promise<{ names: string[]; files: FlaggedFile[] }> {
   const base = await verifiedBase(repoRoot, run);
   try {
-    return riskyChanges(parseRawDiff(await safeGit(repoRoot, guardDiffArgs(base, tip))));
+    const entries = parseRawDiff(await safeGit(repoRoot, guardDiffArgs(base, tip)));
+    return { names: riskyChanges(entries), files: riskyFiles(entries) };
   } catch (err) {
     throw new PrError(409, "base_unverified", `Could not list what ${run.branch} changes, so nothing was pushed: ${gitReason(err)}`);
   }
@@ -267,12 +298,13 @@ export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }: {
 
   // Fails closed: without a checked base and a readable diff, nothing goes out,
   // not even with "push anyway".
-  const risky = await sensitivePaths(repoRoot, run, sha);
+  const { names: risky, files } = await sensitivePaths(repoRoot, run, sha);
   if (risky.length && !allowSensitive) {
     throw new PrError(
       409,
       "sensitive_paths",
       `The branch changes files that run in CI, in builds or steer later agents: ${risky.slice(0, 8).join(", ")}${risky.length > 8 ? " and more" : ""}. Read the diff first.`,
+      files,
     );
   }
 

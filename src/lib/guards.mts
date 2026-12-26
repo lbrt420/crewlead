@@ -3,7 +3,7 @@
 // Claude printed. Each returns the value typed, or says it is not that.
 
 import type {
-  Attempt, Chat, ChatAction, ChatMessage, Check, Commit, Feedback, FileChange, IssueSummary, MergeState, OpenWork, Plan, PrProblem, Runner, RunRecord,
+  Attempt, Chat, ChatAction, ChatMessage, Check, Commit, Feedback, FileChange, FlaggedFile, IssueSummary, MergeState, OpenWork, Plan, PrProblem, Runner, RunRecord,
   Ship, StoredPhase, Tokens, WalkRound, Workflow, WorkflowFile, WorkflowStep,
 } from "../types.mts";
 
@@ -95,7 +95,10 @@ const isAttempt = (v: unknown): v is Attempt =>
 const isOpenWork = (v: unknown): v is OpenWork => isRecord(v) && isBoolean(v.unreviewed) && isStringList(v.attention);
 const isShip = (v: unknown): v is Ship => isRecord(v) && isNumber(v.pr) && isString(v.prUrl) && opt(v.threadIds, isStringList);
 const isMergeState = (v: unknown): v is MergeState => isRecord(v) && isString(v.status) && optNull(v.reason, isString) && isString(v.at) && opt(v.sha, isString);
-const isPrProblem = (v: unknown): v is PrProblem => isRecord(v) && isString(v.code) && isString(v.message);
+const isFlaggedFile = (v: unknown): v is FlaggedFile => isRecord(v) && isString(v.path) && optNull(v.reason, isString);
+// Exported for its test: run files from before the file list have neither of the last two.
+export const isPrProblem = (v: unknown): v is PrProblem =>
+  isRecord(v) && isString(v.code) && isString(v.message) && opt(v.files, listOf(isFlaggedFile)) && opt(v.filesTotal, isNumber);
 
 /**
  * A run file's content. The run process writes these, but a file can be torn,
