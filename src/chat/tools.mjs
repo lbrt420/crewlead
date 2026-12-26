@@ -1,0 +1,241 @@
+// What the lead can do besides reading code. Claude reaches these over MCP
+// (JSON-RPC on a local address with a per chat token). The rule that agents
+// only start after the owner's OK is enforced here and in approvePlan, not in
+// the prompt: no tool starts a first run.
+
+import { stepsLine } from "../../public/workflow-rules.js";
+import { countOwnAttempt } from "./service.mjs";
+
+export class ToolError extends Error {}
+
+const SCOPES = ["backend", "web", "app", "full stack"];
+const str = (description) => ({ type: "string", description });
+const list = (description) => ({ type: "array", items: { type: "string" }, minItems: 1, maxItems: 40, description });
+const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
+
+const TOOLS = {
+  propose_plan: {
+    kinds: ["feature"],
+    description: "Show the owner a plan card with an OK button. They can start the agents, or only file it as a tracker issue for later. You can do neither yourself. A new plan replaces one that is still waiting.",
+    inputSchema: obj(
+      {
+        title: str("Short title of the work, without a scope tag."),
+        scope: { type: "string", enum: SCOPES, description: "Which parts of the product change." },
+        summary: str("What the owner reads before saying OK: at most 5 short lines."),
+        brief: str("The full task for the agents, in markdown: goal, decisions made with the owner, acceptance steps. They see nothing else of this chat."),
+        workflow: str("Name of the workflow that fits, from list_workflows. Left out, it is the owner's default. The owner can change it on the card."),
+        issue_id: str("Tracker issue this work is for, only if there is one."),
+      },
+      ["title", "scope", "summary", "brief"],
+    ),
+  },
+  list_workflows: { kinds: ["feature"], description: "The owner's workflows: which steps the agents go through.", inputSchema: obj({}) },
+  run_status: {
+    kinds: ["feature", "general"],
+    description: "The state of a run: step, checks, commits, PR, error. In a feature chat leave run_id out for this feature's run.",
+    inputSchema: obj({ run_id: str("Run id.") }),
+  },
+  list_runs: { kinds: ["general"], description: "All runs, newest first.", inputSchema: obj({}) },
+  list_runners: {
+    kinds: ["feature", "general"],
+    description:
+      "What the Runners page shows: dev servers, scripts and emulators running on the owner's computer right now, with folder, branch, ports and start time. No ports or an old start time is a hint that one is forgotten, not proof. guard says why one can not be stopped from a chat: it is this portal, or agents are working in it. Only a general chat can suggest stopping one.",
+    inputSchema: obj({}),
+  },
+  propose_stop_runners: {
+    kinds: ["general"],
+    description: "Show the owner a card that names these runners, with an OK button. They stop only after the OK; you cannot stop them yourself. Call list_runners first. A new card replaces one that is still waiting.",
+    inputSchema: obj({ runner_ids: list("The id of each runner, from list_runners."), reason: str("Why these can go, in at most 2 short lines. Say what you are not sure of.") }, ["runner_ids", "reason"]),
+  },
+  list_issues: {
+    kinds: ["feature", "general"],
+    description: "Open issues in the tracker.",
+    inputSchema: obj({ query: str("Words in the title, or an issue number.") }),
+  },
+  note_to_agents: {
+    kinds: ["feature"],
+    description: "Pass a note to this feature's running agents. The next step that starts reads it.",
+    inputSchema: obj({ text: str("The note.") }, ["text"]),
+  },
+  request_changes: {
+    kinds: ["feature"],
+    description: "Start another attempt on the same branch after the run ended. Use it for what the owner asked for or to finish the agreed plan, never for new work.",
+    inputSchema: obj({ text: str("Exactly what to change.") }, ["text"]),
+  },
+  stop_run: { kinds: ["feature"], description: "Stop this feature's running agents.", inputSchema: obj({}) },
+  start_feature_chat: {
+    kinds: ["general"],
+    description: "Open a feature chat for work the owner wants done. Its lead starts with your summary.",
+    inputSchema: obj({ title: str("Short title."), summary: str("What the owner wants and what was decided so far.") }, ["title", "summary"]),
+  },
+};
+
+export const toolsFor = (kind) =>
+  Object.entries(TOOLS)
+    .filter(([, t]) => t.kinds.includes(kind))
+    .map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema }));
+
+function checkArgs(tool, args) {
+  const { properties, required } = tool.inputSchema;
+  const out = {};
+  for (const [key, spec] of Object.entries(properties)) {
+    const v = args?.[key];
+    if (v === undefined || v === null || v === "") {
+      if (required.includes(key)) throw new ToolError(`${key} is required`);
+      continue;
+    }
+    if (spec.type === "array") {
+      if (!Array.isArray(v) || !v.length || v.length > spec.maxItems || v.some((x) => typeof x !== "string" || x.length > 200)) throw new ToolError(`${key} must be a list of 1 to ${spec.maxItems} texts`);
+      out[key] = [...new Set(v)];
+      continue;
+    }
+    if (typeof v !== "string") throw new ToolError(`${key} must be text`);
+    if (v.length > 20_000) throw new ToolError(`${key} is too long`);
+    if (spec.enum && !spec.enum.includes(v)) throw new ToolError(`${key} must be one of: ${spec.enum.join(", ")}`);
+    // Invisible characters could hide words from the owner who approves this.
+    out[key] = v.replace(/\p{Cf}/gu, "").trim();
+  }
+  return out;
+}
+
+export function runSummary(run) {
+  return {
+    id: run.id,
+    title: run.title,
+    status: run.status,
+    outcome: run.outcome,
+    attempt: run.iteration ?? 1,
+    round: run.round,
+    error: run.error,
+    pr: run.prUrl,
+    pr_problem: run.prError?.message ?? null,
+    steps: (run.phases ?? []).map((p) => ({ step: p.label, status: p.status, summary: p.summary })),
+    checks: run.rounds?.at(-1)?.checks ?? [],
+    commits: (run.commits ?? []).map((c) => c.subject),
+    files_changed: (run.files ?? []).length,
+  };
+}
+
+// deps: { store, workflows, runs: { get, list, note, continue, stop }, runners, issues, issueIdRe, openChat, newId }
+export async function callTool(deps, chatId, name, rawArgs) {
+  const chat = await deps.store.get(chatId);
+  const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
+  if (!chat || !tool || !tool.kinds.includes(chat.kind)) throw new ToolError(`No tool ${name}`);
+  const args = checkArgs(tool, rawArgs);
+
+  if (name === "list_workflows") {
+    const { workflows, defaultId } = await deps.workflows.read();
+    return JSON.stringify(workflows.map((w) => ({ name: w.name, default: w.id === defaultId, steps: stepsLine(w) })));
+  }
+  if (name === "propose_plan") {
+    const workflow = await deps.workflows.find(args.workflow ?? null).catch(() => {
+      throw new ToolError("There is no workflow with that name. See list_workflows.");
+    });
+    const issueId = args.issue_id?.toUpperCase() ?? null;
+    if (issueId && !deps.issueIdRe.test(issueId)) throw new ToolError("issue_id is not a tracker issue id");
+    const plan = {
+      id: deps.newId(),
+      title: args.title.slice(0, 160),
+      scope: args.scope,
+      summary: args.summary,
+      brief: args.brief,
+      issueId,
+      workflowId: workflow.id,
+      status: "waiting",
+    };
+    await deps.store.update(chatId, (c) => {
+      if (c.runId) throw new ToolError("This feature already has a run. Use request_changes, or suggest a new feature chat for new work.");
+      // Filed before: the new plan is still about that issue.
+      if (!plan.issueId && c.filed) Object.assign(plan, { issueId: c.filed.issueId, issueUrl: c.filed.issueUrl });
+      c.plan = plan;
+      c.title = plan.title;
+    });
+    await deps.store.add(chatId, { role: "plan", planId: plan.id, text: plan.summary });
+    return "The plan card is on the owner's screen. End your turn now and wait for their answer.";
+  }
+  if (name === "run_status") {
+    const id = chat.kind === "feature" ? chat.runId : args.run_id?.toUpperCase();
+    if (!id) throw new ToolError(chat.kind === "feature" ? "No agents have started for this feature yet" : "run_id is required");
+    const run = await deps.runs.get(id);
+    if (!run) throw new ToolError(`No run ${id}`);
+    return JSON.stringify(runSummary(run), null, 1);
+  }
+  if (name === "list_runs") {
+    return JSON.stringify((await deps.runs.list()).slice(0, 40).map(({ id, title, status, outcome, prUrl }) => ({ id, title, status, outcome, prUrl })));
+  }
+  if (name === "list_runners") {
+    const { supported, runners } = await deps.runners();
+    if (!supported) throw new ToolError("Runners can only be listed on Linux");
+    return JSON.stringify({
+      now: new Date().toISOString(),
+      runners,
+    });
+  }
+  if (name === "propose_stop_runners") {
+    const byId = new Map((await deps.runners()).runners.map((r) => [r.id, r]));
+    const runners = args.runner_ids.map((id) => {
+      const r = byId.get(id);
+      if (!r) throw new ToolError(`No runner ${id} is running now. Call list_runners again.`);
+      if (r.guard) throw new ToolError(`${r.label} can not be stopped from a chat: ${r.guard === "portal" ? "it is this portal" : "agents are working in it. The owner can stop that run"}.`);
+      return r;
+    });
+    const action = { id: deps.newId(), type: "stop_runners", runners, status: "waiting" };
+    await deps.store.update(chatId, (c) => void (c.action = action));
+    // The list comes from the system, not from the lead, so the card can not
+    // name one thing and stop another.
+    await deps.store.add(chatId, { role: "action", actionId: action.id, text: args.reason, runners });
+    return "The card is on the owner's screen. Nothing has stopped yet. End your turn now and wait for their answer.";
+  }
+  if (name === "list_issues") return JSON.stringify((await deps.issues(args.query ?? "")).slice(0, 40));
+  if (name === "start_feature_chat") {
+    const opened = await deps.openChat({ title: args.title.slice(0, 160), text: args.summary });
+    await deps.store.add(chatId, { role: "link", chatId: opened.id, text: opened.title });
+    return "Opened. The owner sees a link to it here.";
+  }
+  if (!chat.runId) throw new ToolError("No agents have started for this feature yet");
+  if (name === "note_to_agents") {
+    await deps.runs.note(chat.runId, args.text.slice(0, 1000));
+    return "Noted. The next step that starts reads it.";
+  }
+  if (name === "request_changes") {
+    const run = await deps.runs.get(chat.runId);
+    // Stopped by the owner: only their word starts it again.
+    if (run?.status === "stopped" && chat.leadStopped !== run.startedAt && !(chat.spokeAt > run.finishedAt)) {
+      throw new ToolError("The owner stopped these agents. Ask them before starting again.");
+    }
+    await countOwnAttempt(deps.store, chatId, () => deps.runs.continue(chat.runId, args.text));
+    return "A new attempt started. You will be told when it ends.";
+  }
+  const run = await deps.runs.get(chat.runId);
+  await deps.runs.stop(chat.runId);
+  await deps.store.update(chatId, (c) => void (c.leadStopped = run?.startedAt));
+  return "Stopping.";
+}
+
+// One JSON-RPC message in, the answer out (null for a notification).
+export async function handleRpc(deps, chatId, msg) {
+  if (!msg || typeof msg.method !== "string") return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid request" } };
+  if (msg.id === undefined) return null;
+  const ok = (result) => ({ jsonrpc: "2.0", id: msg.id, result });
+  if (msg.method === "initialize") {
+    return ok({
+      protocolVersion: msg.params?.protocolVersion ?? "2025-06-18",
+      capabilities: { tools: {} },
+      serverInfo: { name: "crewlead", version: "1" },
+    });
+  }
+  if (msg.method === "ping") return ok({});
+  if (msg.method === "tools/list") {
+    const chat = await deps.store.get(chatId);
+    return ok({ tools: chat ? toolsFor(chat.kind) : [] });
+  }
+  if (msg.method === "tools/call") {
+    try {
+      return ok({ content: [{ type: "text", text: await callTool(deps, chatId, msg.params?.name, msg.params?.arguments) }] });
+    } catch (err) {
+      // Refusals ("agents busy") go to the lead as text, so it can say so.
+      return ok({ content: [{ type: "text", text: String(err?.message ?? err) }], isError: true });
+    }
+  }
+  return { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } };
+}

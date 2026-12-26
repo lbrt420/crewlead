@@ -1,0 +1,895 @@
+// The dashboard server. No dependencies.
+//
+//   npm start
+//   npm run demo   (sample data, starts nothing)
+//
+// Binds to 127.0.0.1 only: logs can quote code and issue text, so this must
+// never be reachable from the network without auth in front of it.
+// Env: LINEAR_API_KEY (issue picker), ALLOWED_LOGINS (Tailscale logins that
+// may start runs, comma separated), MAX_AGENTS (only the default for
+// the agents at once setting, which lives in settings.json).
+
+import { createServer } from "node:http";
+import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { prNumberOf, reviewRequest, ReviewError, tryMerge } from "./review.mjs";
+import { continueRun, createLinearIssue, effectiveRun, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, withRunLock } from "./launcher.mjs";
+import { baseRef, branchFor, config, configText, dataDir, demo, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mjs";
+import { leadCheckout } from "../chat/checkout.mjs";
+import { demoLead } from "../chat/demo.mjs";
+import { LeadEngine } from "../chat/engine.mjs";
+import { ChatError, ChatService } from "../chat/service.mjs";
+import { ChatStore } from "../chat/store.mjs";
+import { handleRpc } from "../chat/tools.mjs";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { MODELS } from "../models.mjs";
+import { WorkflowError, WorkflowStore } from "../workflows.mjs";
+import { PrError, pushAndOpenPr } from "../pr.mjs";
+import { MAX_AGENTS_LIMIT, readSettings, writeSettings } from "../settings.mjs";
+import { alertFor, isPushEndpoint, publicKey, PushStore, sendEmptyPush } from "./push.mjs";
+import { listRunners, stopRunners } from "./runners.mjs";
+import { randomUUID } from "node:crypto";
+
+const runsDir = path.join(dataDir, "runs");
+const logsDir = path.join(dataDir, "logs");
+const eventsDir = path.join(dataDir, "events");
+const notesDir = path.join(dataDir, "notes");
+const reportsDir = path.join(dataDir, "reports");
+const issuesDir = path.join(dataDir, "issues");
+const publicDir = path.join(toolDir, "public");
+const repoRoot = config.repo;
+const allowedLogins = (process.env.ALLOWED_LOGINS ?? "")
+  .split(",")
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean);
+const port = Number(process.env.PORT ?? 4600);
+
+const AGENT_NAME = /^[a-z]+(-\d+)?$/;
+const LOG_TAIL_BYTES = 64 * 1024;
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".webp": "image/webp",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".webmanifest": "application/manifest+json",
+  ".mp4": "video/mp4",
+};
+
+async function listRuns() {
+  const files = await readdir(runsDir).catch(() => []);
+  const runs = await Promise.all(
+    files
+      .filter((f) => f.endsWith(".json"))
+      .map(async (f) => {
+        try {
+          return JSON.parse(await readFile(path.join(runsDir, f), "utf8"));
+        } catch {
+          // A run file is rewritten while the agent works; a half written
+          // read is skipped and picked up on the next poll.
+          return null;
+        }
+      }),
+  );
+  return runs
+    .filter(Boolean)
+    // Fixture runs are frozen in time; only real runs get the liveness check.
+    .map((r) => (demo ? r : effectiveRun(r)))
+    .sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
+}
+
+const EVENTS_MAX_BYTES = 4 * 1024 * 1024;
+
+// Returns the events after line `after`. `next` is the line count to send
+// back on the next poll; `reset` tells the page a rerun replaced the feed.
+async function readEvents(issueId, after) {
+  const handle = await open(path.join(eventsDir, `${issueId}.jsonl`), "r").catch(() => null);
+  if (!handle) return { next: 0, reset: after > 0, events: [] };
+  try {
+    const { size } = await handle.stat();
+    const length = Math.min(size, EVENTS_MAX_BYTES);
+    const buf = Buffer.alloc(length);
+    await handle.read(buf, 0, length, 0);
+    const text = buf.toString("utf8");
+    // Only whole lines: the run may be mid append.
+    const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
+    const reset = after > lines.length;
+    const from = reset ? 0 : after;
+    const events = [];
+    for (const line of lines.slice(from)) {
+      try {
+        events.push(JSON.parse(line));
+      } catch {
+        // A torn line from a crash; skip it.
+      }
+    }
+    return { next: lines.length, reset, events };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readLogTail(issueId, agent) {
+  const file = path.join(logsDir, `agent-${issueId.toLowerCase()}-${agent}.log`);
+  const handle = await open(file, "r").catch(() => null);
+  if (!handle) return null;
+  try {
+    // Only the tail is read: logs grow for the whole run and are polled every 2s.
+    const { size } = await handle.stat();
+    const length = Math.min(size, LOG_TAIL_BYTES);
+    const buf = Buffer.alloc(length);
+    await handle.read(buf, 0, length, size - length);
+    let text = buf.toString("utf8");
+    // Drop the partial first line so the tail starts on a clean line.
+    if (size > length) text = text.slice(text.indexOf("\n") + 1);
+    return text;
+  } finally {
+    await handle.close();
+  }
+}
+
+// Blocks DNS rebinding: a web page cannot point its own hostname at
+// 127.0.0.1 and read the logs. tailscale serve keeps the ts.net Host.
+function isAllowedHost(host) {
+  if (!host) return false;
+  const name = host.replace(/:\d+$/, "");
+  return name === "127.0.0.1" || name === "localhost" || name.endsWith(".ts.net");
+}
+
+function send(res, status, body, type = "application/json; charset=utf-8") {
+  res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
+  res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+}
+
+// Report pages are written by an agent, so they are untrusted. The sandbox
+// CSP gives them an opaque origin with scripts off: a page cannot call this
+// API (a run start would carry the viewer's Tailscale identity).
+const REPORT_CSP =
+  "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; font-src data:";
+
+// Opened as a page of its own (a new tab, or the home screen app, which has
+// no back button), a report gets the dashboard's own frame with a way back.
+// The report itself loads inside it as a frame, still sandboxed.
+function reportShell(issueId) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07201d">
+<title>${issueId} report</title>
+<link rel="icon" href="/icons/favicon-32.png">
+<style>
+  html, body { height: 100%; margin: 0; background: #07201d; }
+  body { display: flex; flex-direction: column; font: 600 15px/1.2 system-ui, sans-serif; color: #e6f4f1; }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: calc(8px + env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left));
+    border-bottom: 1px solid #123c37;
+  }
+  a {
+    display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 14px;
+    border-radius: 10px; color: #5eead4; text-decoration: none; background: #0b2b27;
+    transition: transform 160ms ease, opacity 160ms ease;
+  }
+  a:hover { opacity: 0.85; }
+  a:active { transform: scale(0.97); }
+  a:focus-visible { outline: 2px solid #5eead4; outline-offset: 2px; }
+  span { color: #9fbfb9; font-weight: 500; }
+  iframe { flex: 1; width: 100%; border: 0; background: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <a href="/?run=${issueId}">&larr; Dashboard</a>
+  <span>${issueId} report</span>
+</header>
+<iframe src="/reports/${issueId}/index.html" title="${issueId} report"></iframe>
+</body>
+</html>`;
+}
+
+async function serveReport(res, issueId, file, req) {
+  const name = file || "index.html";
+  if (!ISSUE_ID.test(issueId) || !/^[\w.-]+\.(html|png|jpe?g|webp|mp4)$/i.test(name)) {
+    return send(res, 404, { error: "not_found" });
+  }
+  // Browsers mark a top level page load with Sec-Fetch-Dest: document; the
+  // dashboard's own Report tab loads it as an iframe and gets the bare page.
+  if (name === "index.html" && req?.headers["sec-fetch-dest"] === "document") {
+    const exists = await stat(path.join(reportsDir, issueId, name)).catch(() => null);
+    if (!exists) return send(res, 404, { error: "not_found" });
+    res.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-src 'self'",
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+    });
+    return res.end(reportShell(issueId));
+  }
+  // iPhone Safari only plays a video served in byte ranges.
+  if (name.endsWith(".mp4")) return serveVideo(req, res, path.join(reportsDir, issueId, name));
+  try {
+    const body = await readFile(path.join(reportsDir, issueId, name));
+    res.writeHead(200, {
+      "content-type": MIME[path.extname(name).toLowerCase()] ?? "application/octet-stream",
+      "content-security-policy": REPORT_CSP,
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "cache-control": "no-store",
+    });
+    res.end(body);
+  } catch {
+    send(res, 404, { error: "not_found" });
+  }
+}
+
+async function serveVideo(req, res, file) {
+  const info = await stat(file).catch(() => null);
+  if (!info?.isFile()) return send(res, 404, { error: "not_found" });
+  const size = info.size;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(req?.headers.range ?? "");
+  let start = 0;
+  let end = size - 1;
+  if (m) {
+    if (m[1] === "" && m[2] === "") return send(res, 416, { error: "bad_range" });
+    if (m[1] === "") start = Math.max(0, size - Number(m[2]));
+    else {
+      start = Number(m[1]);
+      if (m[2] !== "") end = Math.min(Number(m[2]), size - 1);
+    }
+    if (start > end || start >= size) {
+      res.writeHead(416, { "content-range": `bytes */${size}` });
+      return res.end();
+    }
+  }
+  res.writeHead(m ? 206 : 200, {
+    "content-type": "video/mp4",
+    "content-length": end - start + 1,
+    "accept-ranges": "bytes",
+    ...(m ? { "content-range": `bytes ${start}-${end}/${size}` } : {}),
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-store",
+  });
+  const fh = await open(file, "r");
+  const stream = fh.createReadStream({ start, end });
+  stream.on("close", () => fh.close().catch(() => {}));
+  // Safari drops range requests mid way; the file must close then too.
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
+}
+
+async function serveStatic(res, urlPath) {
+  const rel = urlPath === "/" ? "index.html" : urlPath.slice(1);
+  const file = path.resolve(publicDir, rel);
+  if (!file.startsWith(publicDir + path.sep)) return send(res, 404, { error: "not_found" });
+  try {
+    const body = await readFile(file);
+    send(res, 200, body, MIME[path.extname(file)] ?? "application/octet-stream");
+  } catch {
+    send(res, 404, { error: "not_found" });
+  }
+}
+
+let fixtureSettings = { autoPr: false, maxAgents: 1 };
+// One PR at a time, so a double tap cannot push and open two PRs.
+let prLock = Promise.resolve();
+
+async function openPrForRun(issueId, allowSensitive) {
+  const file = path.join(runsDir, `${issueId}.json`);
+  const raw = await readFile(file, "utf8").catch(() => null);
+  if (!raw) throw new PrError(404, "run_not_found", `${issueId} has no run`);
+  const run = effectiveRun(JSON.parse(raw));
+  const url = await pushAndOpenPr({ repoRoot, run, allowSensitive });
+  // The run process has ended (status done), so the server is the only writer.
+  const updated = {
+    ...run,
+    prUrl: url,
+    prError: null,
+    phases: run.phases.map((p) =>
+      p.key === "pr"
+        ? { ...p, status: "done", summary: "Pushed and opened", finishedAt: new Date().toISOString() }
+        : p,
+    ),
+  };
+  await writeFile(`${file}.pr.tmp`, JSON.stringify(updated, null, 2));
+  await rename(`${file}.pr.tmp`, file);
+  return updated;
+}
+
+// Starting a run spends the Max plan and writes to the repo, so it needs more
+// than "is on the tailnet": a same origin request (no CSRF from other sites)
+// from an allowed Tailscale login, or a direct local request on this machine.
+function canStartRuns(req) {
+  const host = req.headers.host ?? "";
+  const origin = req.headers.origin;
+  let originHost = null;
+  try {
+    originHost = origin ? new URL(origin).host : null;
+  } catch {
+    // "null" or a garbage Origin is treated as cross site.
+  }
+  if (!originHost || originHost !== host) return false;
+  return canStartRunsForGet(req);
+}
+
+async function readJsonBody(req, limit = 2048) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw new LaunchError(413, "too_large", "Body too large");
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new LaunchError(400, "bad_json", "Body must be JSON");
+  }
+}
+
+async function addNote(issueId, text) {
+  const at = new Date().toISOString();
+  if (demo) return { at, text };
+  await mkdir(notesDir, { recursive: true });
+  await appendFile(path.join(notesDir, `${issueId}.jsonl`), `${JSON.stringify({ at, text })}\n`);
+  await mkdir(eventsDir, { recursive: true });
+  await appendFile(path.join(eventsDir, `${issueId}.jsonl`), `${JSON.stringify({ at, type: "note", text, delivered: false })}\n`);
+  return { at, text };
+}
+
+const getRun = async (id) => (await listRuns()).find((r) => r.id === id) ?? null;
+
+// Demo chats are written to a throwaway folder, never into the repo.
+// The demo writes nothing into the project folder.
+const demoDir = demo ? mkdtempSync(path.join(tmpdir(), "crewlead-demo-")) : null;
+const chatStore = new ChatStore(path.join(demoDir ?? dataDir, "chats"));
+const workflowStore = new WorkflowStore(demoDir ?? dataDir);
+const engine = new LeadEngine({
+  store: chatStore,
+  port,
+  checkout: leadCheckout({ repo: repoRoot, dir: path.join(dataDir, "lead-checkout"), branch: config.baseBranch }),
+  model: config.leadModel,
+  promptFile: path.join(toolDir, "prompts", "lead-prompt.md"),
+  projectName: config.name,
+  extraPrompt: configText("lead.md"),
+  cacheDir: path.join(dataDir, "cache"),
+  lead: demo ? (o) => demoLead(toolDeps, o) : undefined,
+});
+const chats = new ChatService({
+  store: chatStore,
+  engine,
+  // A reused pid must not hold the news back forever.
+  settled: (run) => typeof run.pid !== "number" || !pidAlive(run.pid) || Date.now() - Date.parse(run.finishedAt) > 15 * 60_000,
+  fileIssue: demo ? async () => ({ id: "DEMO-21", url: "https://linear.app/" }) : process.env.LINEAR_API_KEY ? createLinearIssue : null,
+  stopRunners: async (ids) => {
+    if (!demo) return stopRunners(ids, runnerOptions);
+    ids.forEach((id) => demoStopped.add(id));
+    return Object.fromEntries(ids.map((id) => [id, "stopped"]));
+  },
+  startRun: demo ? async () => ({ id: "DEMO-12" }) : (o) => startRun({ ...o, repoRoot, runsDir, issuesDir }),
+});
+const runnerOptions = { agentAvd: config.phone?.avd ?? null };
+const demoStopped = new Set();
+
+async function currentRunners() {
+  if (!demo) return listRunners(runnerOptions);
+  const sample = JSON.parse(await readFile(path.join(dataDir, "runners.json"), "utf8"));
+  return { supported: true, runners: sample.filter((r) => !demoStopped.has(r.id)).map(({ upSeconds, ...r }) => ({ ...r, startedAt: new Date(demoStart - upSeconds * 1000).toISOString() })) };
+}
+
+const toolDeps = {
+  store: chatStore,
+  runners: currentRunners,
+  issueIdRe: trackerIdRe,
+  newId: randomUUID,
+  issues: async (q) => (demo ? JSON.parse(await readFile(path.join(dataDir, "issues.json"), "utf8")) : listLinearIssues({ q })),
+  workflows: workflowStore,
+  openChat: (o) => chats.open({ kind: "feature", ...o }),
+  runs: {
+    get: getRun,
+    list: listRuns,
+    note: async (id, text) => {
+      const run = await getRun(id);
+      if (run?.status !== "running" && run?.status !== "queued") throw new Error("The agents are not running. Use request_changes.");
+      return addNote(id, text);
+    },
+    continue: (issueId, text) => {
+      if (text.length > FEEDBACK_MAX) throw new Error(`Keep it under ${FEEDBACK_MAX} characters`);
+      return continueRun({ issueId, text, repoRoot, runsDir });
+    },
+    stop: (issueId) => stopRun({ issueId, runsDir }),
+  },
+};
+
+// Chats hold the owner's own words, so reading them needs the same login as
+// starting runs.
+// Workflow instructions are the owner's words and steer what agents do, so
+// they need the same login as starting runs.
+async function workflowRoute(req, res, url) {
+  const [, , , id, action] = url.pathname.split("/");
+  if (req.method === "GET" && !id) {
+    if (!canStartRunsForGet(req)) return send(res, 403, { error: "forbidden" });
+    return send(res, 200, await workflowStore.read());
+  }
+  if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
+  if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+  let saved = null;
+  if (!id) saved = await workflowStore.save(await readJsonBody(req, 256 * 1024));
+  else if (action === "delete") await workflowStore.remove(id);
+  else if (action === "default") await workflowStore.makeDefault(id);
+  else return send(res, 404, { error: "not_found" });
+  return send(res, 200, { ...(await workflowStore.read()), savedId: saved?.id ?? null });
+}
+
+async function chatRoute(req, res, url) {
+  const [, , , id, action] = url.pathname.split("/");
+  if (req.method === "GET") {
+    if (!canStartRunsForGet(req)) return send(res, 403, { error: "forbidden" });
+    if (!id) {
+      const all = await chatStore.list();
+      return send(res, 200, all.map((c) => ({ id: c.id, kind: c.kind, title: c.title, runId: c.runId, planWaiting: c.plan?.status === "waiting", actionWaiting: c.action?.status === "waiting", filedAs: c.plan?.status === "filed" ? c.plan.issueId : null, updatedAt: c.updatedAt, busy: engine.activity(c.id).busy })));
+    }
+    const chat = action ? null : await chatStore.get(id);
+    if (!chat) return send(res, 404, { error: "chat_not_found", message: "This chat is gone" });
+    const after = Math.max(0, Number(url.searchParams.get("after")) || 0);
+    const all = await chatStore.messages(id);
+    const { sessionId: _, ...shown } = chat;
+    return send(res, 200, { chat: { ...shown, canFile: Boolean(chats.fileIssue) }, messages: all.slice(after), next: all.length, activity: engine.activity(id) });
+  }
+  if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
+  if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+  const body = await readJsonBody(req, 64 * 1024);
+  if (!id) return send(res, 201, { id: (await chats.open({ kind: body?.kind, text: body?.text })).id });
+  if (action === "messages") return send(res, 201, await chats.send(id, body?.text));
+  if (action === "plan") {
+    const chat = await chats.answerPlan(id, body?.planId, body?.action, typeof body?.workflowId === "string" ? body.workflowId : undefined);
+    return send(res, 200, { plan: chat.plan, runId: chat.runId });
+  }
+  if (action === "action") return send(res, 200, { action: await chats.answerAction(id, body?.actionId, body?.answer) });
+  if (action === "stop") return send(res, 200, { stopped: engine.stop(id) });
+  return send(res, 404, { error: "not_found" });
+}
+
+const demoStart = Date.now();
+
+const server = createServer(async (req, res) => {
+  try {
+    if (!isAllowedHost(req.headers.host)) return send(res, 421, { error: "misdirected" });
+    const url = new URL(req.url ?? "/", "http://localhost");
+
+    if (req.method === "POST" && url.pathname === "/api/runs") {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const body = await readJsonBody(req);
+      const issueId = String(body?.issueId ?? "").toUpperCase();
+      if (!trackerIdRe.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      const workflowId = typeof body?.workflowId === "string" ? body.workflowId : null;
+      // Fixture mode never touches Linear, git or tmux: it only answers like
+      // the real server so the UI can be built and tested.
+      if (demo) return send(res, ...fixtureStart(issueId));
+      const run = await startRun({ issueId, workflowId, repoRoot, runsDir, issuesDir });
+      return send(res, 202, run);
+    }
+
+    const prMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/pr$/);
+    if (req.method === "POST" && prMatch) {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const issueId = prMatch[1];
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      // Empty body is fine (plain click); "allowSensitive" only after the user
+      // confirmed the second warning in the UI.
+      const body = req.headers["content-length"] === "0" ? {} : await readJsonBody(req).catch(() => ({}));
+      const allowSensitive = body?.allowSensitive === true;
+      if (demo) {
+        if (issueId.endsWith("-998") && !allowSensitive) {
+          return send(res, 409, { error: "sensitive_paths", message: "The branch changes files that run in CI or build tooling: .github/workflows/ci.yml, package.json. Read the diff first." });
+        }
+        if (issueId.endsWith("-999")) return send(res, 502, { error: "push_failed", message: "git push failed: rejected" });
+        return send(res, 200, { prUrl: `https://github.com/${config.github}/pull/${issueId.split("-")[1]}` });
+      }
+      const next = prLock.then(() => openPrForRun(issueId, allowSensitive));
+      prLock = next.catch(() => {});
+      return send(res, 200, await next);
+    }
+
+    // The owner read the report and wants changes: the run continues on its
+    // branch with this text as the brief.
+    const feedbackMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/feedback$/);
+    if (req.method === "POST" && feedbackMatch) {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const issueId = feedbackMatch[1];
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      const body = await readJsonBody(req);
+      const text = typeof body?.text === "string" ? body.text.trim() : "";
+      if (!text) return send(res, 400, { error: "empty_feedback", message: "Write what should change first" });
+      if (text.length > FEEDBACK_MAX) {
+        return send(res, 400, { error: "feedback_too_long", message: `Keep it under ${FEEDBACK_MAX} characters` });
+      }
+      if (demo) {
+        const prev = JSON.parse(await readFile(path.join(runsDir, `${issueId}.json`), "utf8").catch(() => "{}"));
+        return send(res, 202, { id: issueId, status: "queued", iteration: (prev.iteration ?? 1) + 1 });
+      }
+      return send(res, 202, await continueRun({ issueId, text, repoRoot, runsDir }));
+    }
+
+    // "Fix review comments": this host reads the review bot's open threads on the
+    // run's PR and starts an attempt that fixes them, pushes and then merges.
+    const reviewMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/review-fix$/);
+    if (req.method === "POST" && reviewMatch) {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const issueId = reviewMatch[1];
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      const run = JSON.parse(await readFile(path.join(runsDir, `${issueId}.json`), "utf8").catch(() => "null"));
+      if (!run) return send(res, 404, { error: "run_not_found", message: `No run for ${issueId}` });
+      const prUrl = run.prUrl ?? [...(run.history ?? [])].reverse().find((h) => h.prUrl)?.prUrl ?? null;
+      const pr = prNumberOf(prUrl);
+      if (!pr) return send(res, 409, { error: "no_pr", message: "This run has no open PR yet. Push it first." });
+      if (run.workflow && !run.workflow.steps.some((s) => s.kind === "walkthrough")) {
+        return send(res, 409, { error: "no_walkthrough", message: "This run has no walkthrough step, so its fixes cannot merge by themselves. Use Request changes instead." });
+      }
+      if (demo) return send(res, 202, { id: issueId, status: "queued", iteration: (run.iteration ?? 1) + 1 });
+      const { text, threadIds } = await reviewRequest(pr, repoRoot);
+      return send(res, 202, await continueRun({ issueId, text, repoRoot, runsDir, ship: { pr, prUrl, threadIds } }));
+    }
+
+    const stopMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/stop$/);
+    if (req.method === "POST" && stopMatch) {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const issueId = stopMatch[1];
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      if (demo) return send(res, 200, { stopping: true });
+      return send(res, 200, await stopRun({ issueId, runsDir }));
+    }
+
+    // A note for the agents of a running run. The next phase that starts puts
+    // every note in its prompt; a phase already working does not see it.
+    const noteMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/notes$/);
+    if (req.method === "POST" && noteMatch) {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const issueId = noteMatch[1];
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      const body = await readJsonBody(req);
+      const text = typeof body?.text === "string" ? body.text.trim().slice(0, 1000) : "";
+      if (!text) return send(res, 400, { error: "empty_note", message: "Write a note first" });
+      return send(res, 201, await addNote(issueId, text));
+    }
+
+    // The lead's tools. Only the Claude process of a running turn knows the
+    // token, and a proxied request (tailscale serve) is never let in.
+    const mcpMatch = url.pathname.match(/^\/mcp\/([^/]+)$/);
+    if (mcpMatch) {
+      if (req.headers["x-forwarded-for"] || !engine.checkToken(mcpMatch[1], req.headers.authorization)) return send(res, 403, { error: "forbidden" });
+      if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
+      const answer = await handleRpc(toolDeps, mcpMatch[1], await readJsonBody(req, 256 * 1024));
+      if (answer) return send(res, 200, answer);
+      res.writeHead(202);
+      return res.end();
+    }
+
+    if (url.pathname === "/api/workflows" || url.pathname.startsWith("/api/workflows/")) return await workflowRoute(req, res, url);
+
+    if (url.pathname === "/api/chats" || url.pathname.startsWith("/api/chats/")) return await chatRoute(req, res, url);
+
+    if (req.method === "POST" && (url.pathname === "/api/push/subscribe" || url.pathname === "/api/push/unsubscribe")) {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const body = await readJsonBody(req);
+      const endpoint = typeof body?.endpoint === "string" ? body.endpoint : "";
+      if (!isPushEndpoint(endpoint)) return send(res, 400, { error: "bad_subscription", message: "Not a push service address" });
+      if (demo) return send(res, 200, { subscribed: url.pathname.endsWith("/subscribe") });
+      const subscribing = url.pathname.endsWith("/subscribe");
+      await pushStore.update((st) => {
+        st.subs = st.subs.filter((x) => x.endpoint !== endpoint);
+        if (subscribing) st.subs.push({ endpoint, at: new Date().toISOString() });
+      });
+      return send(res, 200, { subscribed: subscribing });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/push/test") {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const body = await readJsonBody(req).catch(() => ({}));
+      const endpoint = typeof body?.endpoint === "string" ? body.endpoint : "";
+      if (demo) return send(res, 200, { sent: true });
+      const subs = (await pushStore.read()).subs.filter((x) => !endpoint || x.endpoint === endpoint);
+      if (!subs.length) return send(res, 409, { error: "not_subscribed", message: "Turn on alerts first" });
+      await pushStore.update((st) => {
+        st.alerts = [{ id: randomUUID(), runId: null, at: new Date().toISOString(), url: "/", kind: "test", title: "Alerts work", body: "You will get one when a run finishes." }, ...st.alerts].slice(0, 20);
+      });
+      const results = await Promise.all(subs.map((x) => sendEmptyPush(x.endpoint)));
+      return results.includes("ok")
+        ? send(res, 200, { sent: true })
+        : send(res, 502, { error: "push_failed", message: "The push service refused it. Turn alerts off and on again." });
+    }
+
+    if (url.pathname === "/api/settings" && req.method === "POST") {
+      if (!canStartRuns(req)) return send(res, 403, { error: "forbidden" });
+      const body = await readJsonBody(req);
+      const patch = {};
+      if ("autoPr" in (body ?? {})) {
+        if (typeof body.autoPr !== "boolean") return send(res, 400, { error: "bad_settings", message: "autoPr must be true or false" });
+        patch.autoPr = body.autoPr;
+      }
+      if ("maxAgents" in (body ?? {})) {
+        const n = body.maxAgents;
+        if (!Number.isInteger(n) || n < 1 || n > MAX_AGENTS_LIMIT) {
+          return send(res, 400, { error: "bad_settings", message: `Agents at once must be 1 to ${MAX_AGENTS_LIMIT}` });
+        }
+        patch.maxAgents = n;
+      }
+      if (!Object.keys(patch).length) return send(res, 400, { error: "bad_settings", message: "Nothing to change" });
+      if (demo) {
+        fixtureSettings = { ...fixtureSettings, ...patch };
+        return send(res, 200, { ...fixtureSettings, maxAgentsLimit: MAX_AGENTS_LIMIT });
+      }
+      return send(res, 200, { ...(await writeSettings(dataDir, patch)), maxAgentsLimit: MAX_AGENTS_LIMIT });
+    }
+
+    if (req.method !== "GET") return send(res, 405, { error: "method_not_allowed" });
+
+    if (url.pathname === "/api/settings") {
+      const current = demo ? fixtureSettings : await readSettings(dataDir);
+      return send(res, 200, { ...current, maxAgentsLimit: MAX_AGENTS_LIMIT });
+    }
+
+    if (url.pathname === "/api/linear/issues" && demo) {
+      const all = JSON.parse(await readFile(path.join(dataDir, "issues.json"), "utf8"));
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      const ready = url.searchParams.get("ready") === "1";
+      return send(
+        res,
+        200,
+        all.filter(
+          (i) =>
+            (!q || i.title.toLowerCase().includes(q) || i.id.toLowerCase().includes(q)) &&
+            (!ready || i.labels.includes("ready-for-agent")),
+        ),
+      );
+    }
+
+    if (url.pathname === "/api/linear/issues") {
+      const issues = await listLinearIssues({
+        q: url.searchParams.get("q") ?? "",
+        readyOnly: url.searchParams.get("ready") === "1",
+      });
+      return send(res, 200, issues);
+    }
+
+    if (url.pathname === "/api/capabilities") {
+      return send(res, 200, {
+        project: { name: config.name, issuePrefix: config.issuePrefix, baseBranch: config.baseBranch, reviewBot: config.reviewBot?.name ?? null },
+        canStartRuns: canStartRunsForGet(req),
+        linearConfigured: Boolean(process.env.LINEAR_API_KEY || demo),
+        maxAgents: demo ? fixtureSettings.maxAgents : (await readSettings(dataDir)).maxAgents,
+        models: MODELS,
+      });
+    }
+
+    if (url.pathname === "/api/runs") {
+      const runs = await listRuns();
+      if (canStartRunsForGet(req)) return send(res, 200, runs);
+      // Same rule as /api/workflows: the owner's instructions need the login.
+      return send(res, 200, runs.map((r) => (r.workflow ? { ...r, workflow: { ...r.workflow, steps: r.workflow.steps.map(({ instructions: _, ...s }) => s) } } : r)));
+    }
+
+    // What runs on the owner's computer is nobody else's business.
+    if (url.pathname === "/api/runners") {
+      if (!canStartRunsForGet(req)) return send(res, 403, { error: "forbidden" });
+      return send(res, 200, await currentRunners());
+    }
+
+    if (url.pathname === "/api/push/key") return send(res, 200, { publicKey: await publicKey() });
+
+    // Read by the service worker when an empty push arrives.
+    if (url.pathname === "/api/push/latest") {
+      const alerts = demo ? [] : (await pushStore.read()).alerts;
+      return send(res, 200, alerts.slice(0, 5));
+    }
+
+    // Activity feed: every event after line `after`, so the page only fetches
+    // what is new on each poll.
+    // The agent phone's latest screen, written by the device bridge on every
+    // look and every screenshot the walker takes.
+    const liveMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/live\.png$/);
+    if (liveMatch) {
+      const issueId = liveMatch[1];
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      const file = path.join(dataDir, "live", `${issueId}.png`);
+      const [body, info] = await Promise.all([readFile(file).catch(() => null), stat(file).catch(() => null)]);
+      if (!body) return send(res, 404, { error: "no_frame" });
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "cache-control": "no-store",
+        "x-frame-at": info ? new Date(info.mtimeMs).toISOString() : "",
+      });
+      return res.end(body);
+    }
+
+    const eventsMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/events$/);
+    if (eventsMatch) {
+      const issueId = eventsMatch[1];
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      const after = Math.max(0, Number(url.searchParams.get("after")) || 0);
+      return send(res, 200, await readEvents(issueId, after));
+    }
+
+    const logMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/logs\/([^/]+)$/);
+    if (logMatch) {
+      const [, issueId, agent] = logMatch;
+      if (!ISSUE_ID.test(issueId) || !AGENT_NAME.test(agent)) {
+        return send(res, 400, { error: "bad_request" });
+      }
+      const log = await readLogTail(issueId, agent);
+      return log === null
+        ? send(res, 404, { error: "not_found" })
+        : send(res, 200, log, "text/plain; charset=utf-8");
+    }
+
+    const reportMatch = url.pathname.match(/^\/reports\/([^/]+)\/([^/]*)$/);
+    if (reportMatch) return serveReport(res, reportMatch[1], reportMatch[2], req);
+
+    return serveStatic(res, url.pathname);
+  } catch (err) {
+    if (err instanceof LaunchError || err instanceof ChatError || err instanceof WorkflowError || err instanceof PrError || err instanceof ReviewError) {
+      return send(res, err.status, { error: err.code, message: err.message });
+    }
+    console.error(err);
+    send(res, 500, { error: "internal" });
+  }
+});
+
+function fixtureStart(issueId) {
+  if (issueId.endsWith("-999")) {
+    return [409, { error: "branch_exists", message: `Branch ${branchFor(issueId)} already exists. Delete it to rerun.` }];
+  }
+  if (issueId.endsWith("-998")) return [409, { error: "at_capacity", message: "1 of 1 agents busy" }];
+  return [202, { id: issueId, title: "Fixture run", branch: branchFor(issueId), base: baseRef,
+    status: "queued", startedAt: new Date().toISOString(), finishedAt: null, phases: [], commits: [], prUrl: null, error: null }];
+}
+
+// GET has no Origin header, so this only checks who is asking. The UI uses it
+// to hide the "New run" button; the POST check above is the real gate.
+function canStartRunsForGet(req) {
+  const login = String(req.headers["tailscale-user-login"] ?? "").toLowerCase();
+  if (login) return allowedLogins.includes(login);
+  // Came through a proxy without a login: not the owner at this computer,
+  // whatever the Host header says.
+  if (req.headers["x-forwarded-for"] || req.headers.forwarded) return false;
+  const name = (req.headers.host ?? "").replace(/:\d+$/, "");
+  return name === "127.0.0.1" || name === "localhost";
+}
+
+// Finished runs become phone alerts. A run counts once per start time, so a
+// rerun of the same issue alerts again. The first pass after a fresh store
+// only records what already finished, so turning alerts on does not replay
+// the whole history.
+const pushStore = new PushStore(path.join(dataDir, "push.json"));
+const ALERT_EVERY_MS = 5_000;
+
+async function checkForAlerts() {
+  const runs = await listRuns();
+  // The agent phone shows this run's app once its live frame is newer than
+  // the attempt: worth a tap to watch it in the Live tab.
+  const liveNow = [];
+  for (const run of runs) {
+    if (run.status !== "running") continue;
+    const info = await stat(path.join(dataDir, "live", `${run.id}.png`)).catch(() => null);
+    if (info && info.mtimeMs > Date.parse(run.startedAt)) liveNow.push(run);
+  }
+  const fresh = await pushStore.update((st) => {
+    const seeding = !st.seededAt;
+    st.seededAt ??= new Date().toISOString();
+    const out = [];
+    for (const run of runs) {
+      const alert = alertFor(run);
+      if (!alert) continue;
+      const key = `${run.id}@${run.startedAt}`;
+      if (st.seen[key]) continue;
+      st.seen[key] = alert.kind;
+      if (seeding) continue;
+      out.push({ id: randomUUID(), runId: run.id, at: new Date().toISOString(), url: `/?run=${run.id}`, ...alert });
+    }
+    for (const run of liveNow) {
+      const key = `live:${run.id}@${run.startedAt}`;
+      if (st.seen[key]) continue;
+      st.seen[key] = "live";
+      if (seeding) continue;
+      out.push({
+        id: randomUUID(),
+        runId: run.id,
+        at: new Date().toISOString(),
+        url: `/?run=${run.id}&tab=live`,
+        kind: "live",
+        title: `${run.id} is live`,
+        body: `Open the Live tab to watch the walkthrough. ${run.title}`,
+      });
+    }
+    st.alerts = [...out, ...st.alerts].slice(0, 20);
+    return out.length && st.subs.length ? [...st.subs] : [];
+  });
+  for (const sub of fresh) {
+    if ((await sendEmptyPush(sub.endpoint)) === "gone") {
+      await pushStore.update((st) => {
+        st.subs = st.subs.filter((x) => x.endpoint !== sub.endpoint);
+      });
+    }
+  }
+}
+
+// Runs that pushed review fixes wait here until their PR can merge. The run
+// process has ended, so the server is the only writer of the run file.
+const MERGE_EVERY_MS = 60_000;
+const MERGE_GIVE_UP_MS = 3 * 60 * 60 * 1000;
+let merging = false;
+async function checkMerges() {
+  if (merging) return;
+  merging = true;
+  try {
+    for (const run of await listRuns()) {
+      if (run.status !== "done" || run.merge?.status !== "waiting" || !run.ship?.pr) continue;
+      const file = path.join(runsDir, `${run.id}.json`);
+      const unchanged = async () => {
+        const now = JSON.parse(await readFile(file, "utf8").catch(() => "null"));
+        return now && now.startedAt === run.startedAt && now.status === "done" && now.merge?.status === "waiting" ? now : null;
+      };
+      // A new attempt may have started since the list was read.
+      if (!(await unchanged())) continue;
+      let next;
+      if (Date.now() - Date.parse(run.merge.at) > MERGE_GIVE_UP_MS) {
+        next = { status: "stopped", reason: "Waited 3 hours for the review bot and CI" };
+      } else {
+        next = await tryMerge(run.ship.pr, repoRoot, { sha: run.merge.sha, sent: run.ship.threadIds ?? [] }).catch((err) => ({
+          status: "wait",
+          reason: String(err?.message ?? err),
+        }));
+        if (next.status === "wait") continue;
+      }
+      const wrote = await withRunLock(async () => {
+        const fresh = await unchanged();
+        if (!fresh) return false;
+        fresh.merge = { ...fresh.merge, status: next.status, reason: next.reason ?? null, at: new Date().toISOString() };
+        await writeFile(`${file}.merge.tmp`, JSON.stringify(fresh, null, 2));
+        await rename(`${file}.merge.tmp`, file);
+        return true;
+      });
+      if (!wrote && next.status !== "merged") continue;
+      const title =
+        next.status === "merged" ? `${run.id} merged into ${config.baseBranch}` : next.status === "comments" ? `${run.id} has new review comments` : `${run.id} did not merge`;
+      const body =
+        next.status === "merged"
+          ? `PR #${run.ship.pr}: the review bot and CI were clean. ${run.title}`
+          : next.status === "comments"
+            ? `${next.reason}. Tap Fix review comments to send them to the agents.`
+            : `${next.reason}. ${run.title}`;
+      const subs = await pushStore.update((st) => {
+        st.alerts = [
+          { id: randomUUID(), runId: run.id, at: new Date().toISOString(), url: `/?run=${run.id}`, kind: next.status === "merged" ? "ready" : "blocked", title, body },
+          ...st.alerts,
+        ].slice(0, 20);
+        return [...st.subs];
+      });
+      for (const sub of subs) await sendEmptyPush(sub.endpoint).catch(() => {});
+    }
+  } finally {
+    merging = false;
+  }
+}
+
+if (!demo) {
+  const tell = () => listRuns().then((runs) => chats.tellLeads(runs)).catch((err) => console.error(`chats: ${err?.message ?? err}`));
+  setInterval(tell, ALERT_EVERY_MS).unref();
+  engine.recover().catch((err) => console.error(`chats: ${err?.message ?? err}`));
+  setInterval(() => checkMerges().catch((err) => console.error(`merge: ${err?.message ?? err}`)), MERGE_EVERY_MS).unref();
+  const tick = () => checkForAlerts().catch((err) => console.error(`alerts: ${err?.message ?? err}`));
+  setInterval(tick, ALERT_EVERY_MS).unref();
+  tick();
+}
+
+server.listen(port, "127.0.0.1", () => {
+  console.log(`Agent dashboard on http://127.0.0.1:${port}`);
+});

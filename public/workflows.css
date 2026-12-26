@@ -1,0 +1,344 @@
+/* The Workflows editor. List and head parts come from chat.css. */
+
+.workflow-name,
+.workflow-label {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-s);
+  background: none;
+  color: var(--rail-strong);
+  font: 700 18px/1.3 var(--font-ui);
+  letter-spacing: -0.02em;
+}
+
+.workflow-name {
+  margin-left: -8px;
+  padding: 7px 8px;
+}
+
+.workflow-label {
+  margin: -5px 0 0 -8px;
+  padding: 4px 8px;
+  font-size: 16px;
+}
+
+.workflow-name:hover:not(:read-only),
+.workflow-label:hover:not(:read-only) {
+  border-color: var(--rail-border);
+}
+
+.workflow-name:focus-visible,
+.workflow-label:focus-visible,
+.workflow-words:focus-visible {
+  border-color: var(--rail-accent);
+  background: var(--inset);
+  outline: none;
+}
+
+.workflow-name::placeholder,
+.workflow-label::placeholder,
+.workflow-words::placeholder {
+  color: var(--rail-heading);
+  opacity: 1;
+}
+
+.workflow-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: var(--space-5);
+  overflow-y: auto;
+}
+
+.workflow-scroll > * {
+  max-width: 760px;
+}
+
+.workflow-steps {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.workflow-step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+/* One line through all marks, so the order reads at a glance. */
+.workflow-step:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  top: 17px;
+  bottom: calc(-17px - var(--space-3));
+  left: 16px;
+  width: 2px;
+  background: var(--rail-border);
+}
+
+.workflow-mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  margin-top: 10px;
+  border: 1px solid rgba(45, 212, 191, 0.4);
+  border-radius: 50%;
+  background: var(--rail);
+  color: var(--rail-accent);
+}
+
+.workflow-step:not(:last-child)::before {
+  margin-top: 10px;
+}
+
+.workflow-mark .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.workflow-step[data-fixed] .workflow-mark {
+  margin-top: 0;
+  border-color: var(--rail-border);
+  color: var(--rail-heading);
+}
+
+.workflow-fixed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-2);
+  padding: 6px 0;
+  color: var(--rail-heading);
+  font-size: 13.5px;
+}
+
+.workflow-fixed strong {
+  color: var(--rail-text);
+  font-size: 15px;
+}
+
+.workflow-card {
+  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
+  border: 1px solid var(--rail-border);
+  border-radius: var(--radius-l);
+  background: rgba(13, 46, 42, 0.42);
+}
+
+.workflow-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.workflow-card-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.workflow-card-name h3 {
+  margin: 0;
+  color: var(--rail-strong);
+  font-size: 16px;
+  letter-spacing: -0.01em;
+}
+
+.workflow-card-name p {
+  margin: 0;
+  font-size: 13.5px;
+}
+
+.workflow-tools {
+  display: flex;
+  flex: none;
+}
+
+.workflow-tools .icon {
+  width: 17px;
+  height: 17px;
+}
+
+.workflow-card-body {
+  display: grid;
+  grid-template-columns: 170px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-2) var(--space-4);
+  margin-top: var(--space-3);
+}
+
+.workflow-more summary {
+  min-height: 40px;
+  padding-top: 9px;
+  border-radius: var(--radius-s);
+  color: var(--rail-text);
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.workflow-more summary:hover {
+  color: var(--rail-strong);
+}
+
+.workflow-more[open] {
+  grid-column: 1 / -1;
+}
+
+.workflow-words {
+  display: block;
+  width: 100%;
+  min-height: 96px;
+  padding: 10px 12px;
+  border: 1px solid var(--rail-border);
+  border-radius: var(--radius-m);
+  background: var(--inset);
+  color: var(--rail-strong);
+  font: 400 15px/1.55 var(--font-ui);
+  resize: vertical;
+}
+
+.workflow-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+  padding-left: 46px;
+}
+
+.workflow-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-top: var(--space-5);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--rail-border);
+  border-radius: var(--radius-m);
+  font-size: 14px;
+}
+
+.workflow-note:first-child {
+  margin: 0 0 var(--space-4);
+}
+
+.workflow-note > .icon {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--rail-accent);
+}
+
+.workflow-note[data-tone="warn"] {
+  flex-wrap: nowrap;
+  color: #f2c27a;
+}
+
+.workflow-note[data-tone="warn"] > .icon {
+  color: inherit;
+}
+
+.workflow-note label {
+  flex: 1 1 220px;
+}
+
+.workflow-note .field-select {
+  width: auto;
+}
+
+.workflow-extra {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+  font-size: 14px;
+}
+
+.workflow-extra p {
+  margin-right: var(--space-2);
+}
+
+.workflow-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  min-height: 70px;
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--rail-border);
+}
+
+.workflow-status {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+}
+
+.workflow-status[data-tone="done"] {
+  color: #4fd3a3;
+}
+
+.workflow-status[data-tone="warn"] {
+  color: #f0b45f;
+}
+
+.workflow-status[data-tone="failed"] {
+  color: #f3b1aa;
+}
+
+.pipeline-tools {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.pipeline-tools .btn,
+.settings-card .btn {
+  text-decoration: none;
+}
+
+/* The choice on a plan card. */
+.chat-workflow {
+  display: grid;
+  gap: 6px;
+  margin-top: var(--space-4);
+}
+
+.chat-workflow .field-select {
+  max-width: 320px;
+}
+
+.chat-workflow p {
+  font-size: 13.5px;
+}
+
+.chat-workflow p[data-tone="warn"] {
+  color: #f2c27a;
+}
+
+/* More steps than fit side by side: they scroll inside their own box. */
+.plan {
+  overflow-x: auto;
+}
+
+.plan[data-long] .plan-step {
+  min-width: 92px;
+}
+
+@media (max-width: 960px) {
+  .workflow-scroll {
+    padding: var(--space-4);
+  }
+
+  .workflow-card-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workflow-add {
+    padding-left: 0;
+  }
+
+  .workflow-foot {
+    padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom));
+  }
+}

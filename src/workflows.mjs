@@ -1,0 +1,129 @@
+// The owner's workflows, in <dataDir>/workflows.json. Read fresh on every use.
+
+import { randomBytes } from "node:crypto";
+import { readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { workflowProblem } from "../public/workflow-rules.js";
+import { MODEL_IDS } from "./models.mjs";
+
+const OPUS = "claude-opus-5-6";
+const SONNET = "claude-sonnet-5-6";
+const step = (kind, model) => ({ kind, model, instructions: "" });
+
+export const FULL_FEATURE = {
+  id: "full-feature",
+  name: "Full feature",
+  fixRounds: 2,
+  // The walkthrough follows a list and the report writes up what happened.
+  steps: [step("plan", OPUS), step("implement", OPUS), step("review", OPUS), step("walkthrough", SONNET), step("report", SONNET)],
+};
+const QUICK_FIX = { id: "quick-fix", name: "Quick fix", fixRounds: 0, steps: [step("implement", OPUS), step("review", OPUS)] };
+const MAX_WORKFLOWS = 30;
+
+export class WorkflowError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class WorkflowStore {
+  constructor(dir) {
+    this.file = path.join(dir, "workflows.json");
+    // One change at a time: two quick saves must not drop one another.
+    this.queue = Promise.resolve();
+  }
+
+  /** { workflows, defaultId } */
+  async read() {
+    const raw = await readFile(this.file, "utf8").catch((err) => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (raw === null) return { workflows: [FULL_FEATURE, QUICK_FIX], defaultId: FULL_FEATURE.id };
+    try {
+      const data = JSON.parse(raw);
+      if (Array.isArray(data.workflows) && data.workflows.length) return data;
+    } catch {
+      // Falls through: never overwrite the owner's file with the defaults.
+    }
+    throw new WorkflowError(500, "workflows_unreadable", `${this.file} is damaged. Repair or remove it.`);
+  }
+
+  /** The one with this id or name, or the default without one. */
+  async find(wanted) {
+    const { workflows, defaultId } = await this.read();
+    const id = wanted ?? defaultId;
+    const found = workflows.find((w) => w.id === id) ?? workflows.find((w) => w.name.toLowerCase() === String(id).toLowerCase());
+    if (!found) throw new WorkflowError(404, "workflow_not_found", "This workflow no longer exists. Pick another one.");
+    return found;
+  }
+
+  change(fn) {
+    const next = this.queue.then(async () => {
+      const data = structuredClone(await this.read());
+      const out = fn(data);
+      const tmp = `${this.file}.${process.pid}.tmp`;
+      await writeFile(tmp, JSON.stringify(data, null, 2));
+      await rename(tmp, this.file);
+      return out;
+    });
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  save(input) {
+    const w = {
+      id: typeof input?.id === "string" ? input.id : null,
+      // Counts the saves, so a device with an older copy cannot overwrite.
+      rev: (Number.isInteger(input?.rev) ? input.rev : 0) + 1,
+      name: typeof input?.name === "string" ? input.name.trim() : "",
+      fixRounds: input?.fixRounds,
+      steps: Array.isArray(input?.steps)
+        ? input.steps.map((s) => ({
+            kind: s?.kind,
+            model: s?.model,
+            instructions: typeof s?.instructions === "string" ? s.instructions.trim() : "",
+            ...(s?.kind === "custom" ? { label: typeof s.label === "string" ? s.label.trim() : "" } : {}),
+          }))
+        : null,
+    };
+    const problem = workflowProblem(w, MODEL_IDS);
+    if (problem) throw new WorkflowError(400, "bad_workflow", problem);
+    return this.change((data) => {
+      if (data.workflows.some((o) => o.id !== w.id && o.name.toLowerCase() === w.name.toLowerCase())) {
+        throw new WorkflowError(409, "name_taken", `There is already a workflow called ${w.name}.`);
+      }
+      if (w.id) {
+        const at = data.workflows.findIndex((o) => o.id === w.id);
+        if (at < 0) throw new WorkflowError(404, "workflow_not_found", "This workflow was deleted on another device.");
+        if ((data.workflows[at].rev ?? 0) !== w.rev - 1) {
+          throw new WorkflowError(409, "workflow_changed", "This workflow was changed on another device. Save again to replace that version, or undo to see it.");
+        }
+        data.workflows[at] = w;
+        return w;
+      }
+      if (data.workflows.length >= MAX_WORKFLOWS) throw new WorkflowError(409, "too_many", `There can be ${MAX_WORKFLOWS} workflows. Delete one first.`);
+      w.id = `w-${randomBytes(6).toString("hex")}`;
+      data.workflows.push(w);
+      return w;
+    });
+  }
+
+  remove(id) {
+    return this.change((data) => {
+      if (id === data.defaultId) throw new WorkflowError(409, "is_default", "This is the default. Make another one the default first.");
+      const left = data.workflows.filter((w) => w.id !== id);
+      if (left.length === data.workflows.length) throw new WorkflowError(404, "workflow_not_found", "This workflow is already gone.");
+      data.workflows = left;
+    });
+  }
+
+  makeDefault(id) {
+    return this.change((data) => {
+      if (!data.workflows.some((w) => w.id === id)) throw new WorkflowError(404, "workflow_not_found", "This workflow no longer exists.");
+      data.defaultId = id;
+    });
+  }
+}

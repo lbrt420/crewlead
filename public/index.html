@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#04110f" />
+    <title>crewlead</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="apple-mobile-web-app-title" content="crewlead" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/chat.css" />
+    <link rel="stylesheet" href="/runners.css" />
+    <link rel="stylesheet" href="/workflows.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <img class="brand-logo" src="/logo.svg" alt="" width="30" height="30" />
+          <span class="brand-name">crewlead</span>
+          <span class="brand-tag">agents</span>
+        </div>
+        <p class="project" id="project" hidden>Project: <strong id="project-name"></strong></p>
+        <div class="live" id="live" data-state="connecting">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="live-label">Connecting</span>
+        </div>
+        <p class="updated" id="updated"></p>
+        <!-- Shown by app.js only when this login may start runs. -->
+        <button class="btn btn-primary new-run" id="new-run" type="button" aria-haspopup="dialog" aria-label="New run" hidden>
+          <span class="btn-icon" data-icon="plus" aria-hidden="true"></span>
+          <span class="new-run-label">New run</span>
+        </button>
+      </header>
+
+      <nav class="sidebar" aria-label="Views">
+        <a class="nav-item" href="#chat" data-view="chat">
+          <span class="nav-icon" data-icon="ask" aria-hidden="true"></span>
+          <span class="nav-label">Chat</span>
+        </a>
+        <a class="nav-item" href="#orchestration" data-view="orchestration">
+          <span class="nav-icon" data-icon="orchestration" aria-hidden="true"></span>
+          <span class="nav-label">Pipeline</span>
+        </a>
+        <a class="nav-item" href="#agents" data-view="agents">
+          <span class="nav-icon" data-icon="agents" aria-hidden="true"></span>
+          <span class="nav-label">Agents</span>
+          <span class="nav-count" id="count-agents"></span>
+        </a>
+        <a class="nav-item" href="#runs" data-view="runs">
+          <span class="nav-icon" data-icon="runs" aria-hidden="true"></span>
+          <span class="nav-label">Runs</span>
+          <span class="nav-count" id="count-runs"></span>
+        </a>
+        <a class="nav-item" href="#runners" data-view="runners">
+          <span class="nav-icon" data-icon="terminal" aria-hidden="true"></span>
+          <span class="nav-label">Runners</span>
+          <span class="nav-count" id="count-runners"></span>
+        </a>
+        <a class="nav-item" href="#settings" data-view="settings">
+          <span class="nav-icon" data-icon="settings" aria-hidden="true"></span>
+          <span class="nav-label">Settings</span>
+        </a>
+        <!-- At a glance on wide screens; the switches live on the Settings page. -->
+        <a class="glance" id="settings-glance" href="#settings" hidden>
+          <span class="glance-title">Settings</span>
+          <span class="glance-row"><span>Auto PR</span><strong id="glance-auto-pr"></strong></span>
+          <span class="glance-row"><span>Agents at once</span><strong id="glance-agents"></strong></span>
+        </a>
+      </nav>
+
+      <main class="main" id="main" tabindex="-1">
+        <div class="view view-chat" id="view-chat" data-open="false" hidden>
+          <div class="chat-side">
+            <div class="chat-side-actions">
+              <a class="btn btn-primary" href="#chat/new"><span data-icon="plus" class="btn-icon" aria-hidden="true"></span>New feature</a>
+              <a class="btn btn-ghost" href="#chat/general">Ask a general question</a>
+            </div>
+            <div class="chat-list" id="chat-list"></div>
+          </div>
+          <section class="chat-thread panel" id="chat-thread" aria-label="Chat with the lead" hidden>
+            <header class="chat-head" id="chat-head"></header>
+            <div id="chat-strip" hidden></div>
+            <div class="chat-log-wrap">
+              <div class="chat-log" id="chat-log" role="log" aria-live="off" aria-label="Messages" tabindex="0">
+                <div class="chat-col" id="chat-messages"></div>
+                <div class="chat-col" id="chat-now"></div>
+              </div>
+              <button class="jump chat-jump" id="chat-jump" type="button" hidden>Jump to latest</button>
+            </div>
+            <form class="chat-form" id="chat-form" novalidate>
+              <div class="chat-box">
+                <label class="sr-only" for="chat-input">Message the lead</label>
+                <textarea class="chat-input" id="chat-input" rows="1" maxlength="8000" aria-describedby="chat-error"></textarea>
+                <button class="btn btn-ghost" id="chat-stop" type="button" aria-label="Stop the lead" hidden><span data-icon="stop" class="btn-icon" aria-hidden="true"></span></button>
+                <button class="btn btn-primary" id="chat-send" type="submit" aria-label="Send"><span data-icon="send" class="btn-icon" aria-hidden="true"></span><span class="btn-label">Send</span></button>
+              </div>
+              <p class="chat-error" id="chat-error" role="alert"></p>
+            </form>
+          </section>
+        </div>
+
+        <!-- Orchestration: pipeline, the run in depth, and the run list. -->
+        <div class="view view-orchestration" id="view-orchestration">
+          <section class="pipeline" aria-labelledby="pipeline-title">
+            <header class="section-head sr-only">
+              <h1 id="pipeline-title">Autonomous pipeline</h1>
+              <p class="flow" id="flow">Setup → Implement → Review → PR</p>
+            </header>
+            <div class="pipeline-tools"><a class="btn btn-ghost" href="#workflows"><span data-icon="pencil" class="btn-icon" aria-hidden="true"></span>Edit workflows</a></div>
+            <div id="pipeline-body"></div>
+          </section>
+
+          <!-- One run in depth. Tabs come from TABS in run-body.js: a new
+               tab is one entry there plus its panel here. -->
+          <section class="run-body panel" id="run-body" aria-label="Run details">
+            <div class="tabs" id="run-tabs" role="tablist" aria-label="Run details"></div>
+
+            <div class="tab-panel tab-panel-activity" id="panel-activity" role="tabpanel" aria-labelledby="tab-activity">
+              <div class="feed-wrap">
+                <div class="feed" id="feed" role="log" aria-live="off" aria-label="Activity feed" tabindex="0"></div>
+                <button class="jump feed-jump" id="feed-jump" type="button" hidden>
+                  <span data-icon="down" aria-hidden="true"></span>
+                  Jump to latest
+                </button>
+              </div>
+              <form class="notes" id="notes" novalidate hidden>
+                <label class="sr-only" for="note-input">Note for the agents</label>
+                <div class="notes-box">
+                  <textarea
+                    class="notes-input"
+                    id="note-input"
+                    rows="2"
+                    maxlength="1000"
+                    placeholder="Write a note for the agents"
+                    aria-describedby="note-hint note-error"
+                  ></textarea>
+                  <button class="btn btn-primary notes-send" id="note-send" type="submit">
+                    <span data-icon="send" aria-hidden="true"></span>
+                    <span id="note-send-label">Send</span>
+                  </button>
+                </div>
+                <div class="notes-foot">
+                  <p class="notes-hint" id="note-hint">Notes reach the next step that starts, not the one working now.</p>
+                  <span class="notes-count" id="note-count" aria-hidden="true"></span>
+                </div>
+                <p class="notes-error" id="note-error" role="alert"></p>
+              </form>
+            </div>
+
+            <div class="tab-panel tab-scroll" id="panel-plan" role="tabpanel" aria-labelledby="tab-plan" tabindex="0" hidden></div>
+            <div class="tab-panel tab-scroll" id="panel-checks" role="tabpanel" aria-labelledby="tab-checks" tabindex="0" hidden></div>
+            <div class="tab-panel tab-scroll" id="panel-changes" role="tabpanel" aria-labelledby="tab-changes" tabindex="0" hidden></div>
+            <div class="tab-panel tab-scroll" id="panel-live" role="tabpanel" aria-labelledby="tab-live" tabindex="0" hidden></div>
+            <div class="tab-panel tab-panel-report" id="panel-report" role="tabpanel" aria-labelledby="tab-report" hidden>
+              <div class="report-view" id="report-view"></div>
+              <!-- After the report: what the owner wants changed. Kept out of
+                   the rebuilt report view so a draft and its focus survive polls. -->
+              <section class="ask" id="ask" aria-labelledby="ask-title" hidden>
+                <div class="ask-history" id="ask-history"></div>
+                <form class="ask-form" id="ask-form" novalidate>
+                  <div class="ask-head">
+                    <span class="ask-head-icon" data-icon="ask" aria-hidden="true"></span>
+                    <div>
+                      <h3 class="ask-title" id="ask-title">Request changes</h3>
+                      <p class="ask-hint" id="ask-hint"></p>
+                    </div>
+                  </div>
+                  <div class="ask-question" id="ask-question" hidden>
+                    <p class="ask-question-label">The agent asked</p>
+                    <p class="ask-question-text" id="ask-question-text"></p>
+                  </div>
+                  <label class="sr-only" for="ask-input">What should change</label>
+                  <textarea
+                    class="ask-input"
+                    id="ask-input"
+                    rows="4"
+                    maxlength="4000"
+                    placeholder="What should change? Be specific: what you saw, what you expected."
+                    aria-describedby="ask-hint ask-error"
+                  ></textarea>
+                  <div class="ask-foot">
+                    <span class="ask-count" id="ask-count" aria-hidden="true"></span>
+                    <button class="btn btn-primary ask-send" id="ask-send" type="submit">
+                      <span class="spinner" id="ask-spinner" aria-hidden="true" hidden></span>
+                      <span id="ask-send-icon" data-icon="send" aria-hidden="true"></span>
+                      <span id="ask-send-label">Send to agents</span>
+                    </button>
+                  </div>
+                  <p class="ask-error" id="ask-error" role="alert"></p>
+                </form>
+                <div class="ask-sent" id="ask-sent" hidden>
+                  <span class="ask-sent-icon" data-icon="check" aria-hidden="true"></span>
+                  <p class="ask-sent-text" id="ask-sent-text" role="status"></p>
+                  <button class="btn btn-ghost ask-follow" id="ask-follow" type="button">Follow in Activity</button>
+                </div>
+              </section>
+            </div>
+
+            <div class="tab-panel tab-panel-logs" id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
+              <header class="output-head">
+                <div class="log-agents" id="log-agents" role="group" aria-label="Agent"></div>
+                <span class="output-source" id="output-source"></span>
+                <button class="jump" id="jump" type="button" hidden>Jump to latest</button>
+              </header>
+              <div
+                class="terminal"
+                id="terminal"
+                tabindex="0"
+                role="log"
+                aria-live="off"
+                aria-label="Agent log"
+              ></div>
+            </div>
+          </section>
+
+          <section class="activity panel" aria-labelledby="activity-title">
+            <h2 id="activity-title">Recent runs</h2>
+            <div class="activity-list" id="activity-list"></div>
+          </section>
+        </div>
+
+        <!-- Workflows: reached from Pipeline, so it has no place of its own in the menu. -->
+        <div class="view view-chat" id="view-workflows" hidden>
+          <div class="chat-side">
+            <h1 class="sr-only">Workflows</h1>
+            <div class="chat-side-actions">
+              <a class="btn btn-primary" id="workflow-new" href="#workflows/new" hidden><span data-icon="plus" class="btn-icon" aria-hidden="true"></span>New workflow</a>
+              <a class="btn btn-ghost" href="#orchestration"><span data-icon="back" class="btn-icon" aria-hidden="true"></span>Back to Pipeline</a>
+            </div>
+            <div class="chat-list" id="workflow-list"></div>
+          </div>
+          <section class="chat-thread panel" id="workflow-editor" aria-label="Workflow" hidden></section>
+        </div>
+
+        <!-- Agents and Runs: the same data as flat lists. -->
+        <div class="view view-list" id="view-agents" hidden>
+          <header class="section-head">
+            <h1>Agents</h1>
+            <p class="flow">Every agent session, newest first</p>
+          </header>
+          <div class="list" id="agents-list"></div>
+        </div>
+
+        <div class="view view-list" id="view-runs" hidden>
+          <header class="section-head">
+            <h1>Runs</h1>
+            <p class="flow">One run per Linear issue, newest first</p>
+          </header>
+          <div class="list" id="runs-list"></div>
+        </div>
+        <div class="view view-list" id="view-runners" hidden>
+          <header class="section-head">
+            <h1>Runners</h1>
+            <p class="flow">Dev servers, scripts and emulators running on this computer</p>
+          </header>
+          <div class="list" id="runners-list"></div>
+        </div>
+        <div class="view view-list view-settings" id="view-settings" hidden>
+          <header class="section-head">
+            <h1>Settings</h1>
+            <p class="flow">How runs start and finish. Changes apply to the next run started.</p>
+          </header>
+          <div class="list settings">
+            <p class="settings-readonly" id="settings-readonly" hidden>
+              <span data-icon="key" aria-hidden="true"></span>
+              Read only. This login can see the settings but not change them.
+            </p>
+
+            <section class="settings-card" aria-labelledby="agents-title">
+              <div class="settings-card-head">
+                <h2 id="agents-title">Agents at once</h2>
+                <p class="settings-status" id="agents-status" role="status"></p>
+              </div>
+              <div
+                class="segments"
+                id="agents-segments"
+                role="radiogroup"
+                aria-labelledby="agents-title"
+                aria-describedby="agents-hint"
+              ></div>
+              <p class="setting-hint" id="agents-hint">
+                Each agent uses up to 8 GB of memory and shares your Max plan. More at once means hitting plan limits sooner.
+              </p>
+              <p class="setting-error" id="agents-error" role="alert"></p>
+            </section>
+
+            <section class="settings-card" aria-label="Auto PR">
+              <div class="setting" id="auto-pr-setting" hidden>
+                <label class="switch setting-switch">
+                  <input id="auto-pr" type="checkbox" role="switch" autocomplete="off" aria-describedby="auto-pr-hint" />
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  <span class="switch-label">Auto PR</span>
+                </label>
+                <p class="setting-hint" id="auto-pr-hint">Finished runs push and open their PR without waiting for you.</p>
+                <p class="setting-error" id="auto-pr-error" role="alert"></p>
+              </div>
+            </section>
+
+            <section class="settings-card alerts-card" aria-labelledby="alerts-title">
+              <div class="settings-card-head">
+                <h2 id="alerts-title">Alerts</h2>
+                <span class="alerts-status" id="alerts-status" data-state="off"><span class="alerts-dot" aria-hidden="true"></span><span id="alerts-status-text">Off</span></span>
+              </div>
+              <p class="setting-hint" id="alerts-hint" aria-live="polite"></p>
+              <div class="alerts-actions" id="alerts-actions" hidden>
+                <button type="button" class="btn btn-primary" id="alerts-on">Turn on alerts</button>
+                <button type="button" class="btn btn-ghost" id="alerts-test" hidden>Send a test</button>
+                <button type="button" class="btn btn-ghost" id="alerts-off" hidden>Turn off</button>
+              </div>
+              <p class="setting-error" id="alerts-error" role="alert"></p>
+            </section>
+
+            <section class="settings-card" aria-labelledby="defaults-title">
+              <div class="settings-card-head">
+                <h2 id="defaults-title">Workflows</h2>
+              </div>
+              <p class="setting-hint">Which steps the agents go through, with the model and instructions of each.</p>
+              <a class="btn btn-ghost" href="#workflows">Edit workflows</a>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <dialog
+      class="sheet"
+      id="new-run-dialog"
+      aria-modal="true"
+      aria-labelledby="new-run-title"
+      aria-describedby="new-run-sub"
+    >
+      <div class="sheet-frame">
+        <header class="sheet-head">
+          <div class="sheet-heading">
+            <h2 id="new-run-title">New run</h2>
+            <p class="sheet-sub" id="new-run-sub"></p>
+          </div>
+          <button class="icon-button" id="new-run-close" type="button" aria-label="Close">
+            <span data-icon="cross" aria-hidden="true"></span>
+          </button>
+        </header>
+
+        <div class="sheet-step" id="new-run-pick">
+          <div class="sheet-tools" id="new-run-tools">
+            <div class="search">
+              <span class="search-icon" data-icon="search" aria-hidden="true"></span>
+              <input
+                class="search-input"
+                id="new-run-search"
+                type="text"
+                inputmode="search"
+                enterkeyhint="search"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                maxlength="100"
+                placeholder="Search by title or issue number"
+                aria-label="Search Linear issues"
+                aria-controls="new-run-list"
+              />
+              <span class="spinner search-busy" id="new-run-busy" aria-hidden="true" hidden></span>
+            </div>
+            <label class="switch">
+              <input id="new-run-ready" type="checkbox" role="switch" autocomplete="off" />
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              <span class="switch-label">Ready for agent only</span>
+            </label>
+          </div>
+          <div class="sheet-list" id="new-run-list"></div>
+          <p class="sheet-count" id="new-run-count" role="status"></p>
+        </div>
+
+        <div class="sheet-step" id="new-run-confirm" hidden></div>
+      </div>
+    </dialog>
+
+    <!-- Polite so a status change never interrupts the log being read. -->
+    <div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
+
+    <noscript>
+      <p class="noscript">This dashboard needs JavaScript to load the agent runs.</p>
+    </noscript>
+  </body>
+</html>

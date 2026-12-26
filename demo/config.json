@@ -1,0 +1,11 @@
+{
+  "name": "Bookshop (demo)",
+  "repo": "/tmp/crewlead-demo",
+  "baseBranch": "main",
+  "issuePrefix": "DEMO",
+  "github": "example/bookshop",
+  "reviewBot": {
+    "login": "coderabbitai",
+    "name": "CodeRabbit"
+  }
+}

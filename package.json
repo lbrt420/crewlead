@@ -1,0 +1,28 @@
+{
+  "name": "crewlead",
+  "version": "0.0.1",
+  "private": true,
+  "description": "A dashboard for coding agents that plan, build, review and try out changes in sandboxes.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server/server.mjs",
+    "demo": "CREWLEAD_DEMO=1 node src/server/server.mjs",
+    "agent": "tsx src/main.mts",
+    "image": "docker build --build-arg AGENT_UID=$(id -u) --build-arg AGENT_GID=$(id -g) -t crewlead:local .",
+    "typecheck": "tsc --noEmit",
+    "test": "CREWLEAD_DEMO=1 node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@ai-hero/sandcastle": "0.20.0",
+    "puppeteer-core": "^25.19.0",
+    "tsx": "^4.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  }
+}

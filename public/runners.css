@@ -1,0 +1,75 @@
+/* The Runners view. Tokens and the row parts come from styles.css. */
+
+.runner {
+  padding: 11px var(--space-3);
+}
+
+.runner-branch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 3px;
+  color: var(--rail-heading);
+  font-size: 12.5px;
+}
+
+.runner-branch > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runner-branch .icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.runner-ports {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.runner-port {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--radius-m);
+  background: rgba(45, 212, 191, 0.1);
+  color: var(--rail-accent);
+  font: 600 13px/1.4 var(--font-mono);
+  text-decoration: none;
+}
+
+.runner-port .icon {
+  width: 13px;
+  height: 13px;
+}
+
+a.runner-port:hover {
+  background: rgba(45, 212, 191, 0.2);
+}
+
+a.runner-port:active {
+  background: rgba(45, 212, 191, 0.28);
+}
+
+a.runner-port:focus-visible {
+  outline: 2px solid var(--rail-accent);
+  outline-offset: 2px;
+}
+
+/* Six places do not fit side by side on a phone, so the label goes below. */
+@media (max-width: 720px) {
+  .sidebar .nav-item {
+    flex: 1 1 0;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 2px;
+    font-size: 11.5px;
+  }
+}

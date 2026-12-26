@@ -1,0 +1,6 @@
+[
+  { "id": "1", "kind": "server", "label": "npm run dev", "detail": "", "folder": "bookshop", "inside": "web", "branch": "main", "upSeconds": 1260, "ports": [3000] },
+  { "id": "2", "kind": "server", "label": "tsx src/server.ts", "detail": "", "folder": "shelf-sorting", "inside": "api", "branch": "feat/shelf-sorting", "upSeconds": 5400, "ports": [4000] },
+  { "id": "3", "kind": "app", "label": "flutter run", "detail": "", "folder": "bookshop", "inside": "", "branch": "main", "upSeconds": 7300, "ports": [] },
+  { "id": "4", "kind": "emulator", "label": "Android emulator", "detail": "Medium Phone", "upSeconds": 7600, "ports": [] }
+]

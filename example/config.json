@@ -1,0 +1,13 @@
+{
+  "name": "My project",
+  "repo": "~/code/my-project",
+  "baseBranch": "main",
+  "issuePrefix": "ABC",
+  "github": "me/my-project",
+  "reviewBot": null,
+  "sensitivePaths": [],
+  "sandbox": { "install": ["npm ci"], "mounts": [] },
+  "services": { "mongo": false, "redis": false },
+  "web": null,
+  "phone": null
+}

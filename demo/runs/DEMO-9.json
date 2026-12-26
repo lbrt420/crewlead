@@ -1,0 +1,155 @@
+{
+  "id": "DEMO-9",
+  "title": "[WEB] Filter the shelf by genre",
+  "scope": "web",
+  "branch": "agent/demo-9",
+  "base": "origin/main",
+  "status": "done",
+  "outcome": "ready",
+  "startedAt": "2026-01-15T07:00:00.000Z",
+  "finishedAt": "2026-01-15T07:32:00.000Z",
+  "round": 1,
+  "maxRounds": 3,
+  "plan": "## Approach\nAdd a genre select above the shelf and keep the choice in the URL.",
+  "rounds": [
+    {
+      "round": 1,
+      "pass": true,
+      "checks": [
+        {
+          "step": "Choosing Poetry shows only poetry",
+          "result": "pass",
+          "evidence": "4 of 31 books shown"
+        },
+        {
+          "step": "The choice survives a reload",
+          "result": "pass",
+          "evidence": "?genre=poetry"
+        }
+      ],
+      "issues": []
+    }
+  ],
+  "phases": [
+    {
+      "key": "setup",
+      "label": "Setup",
+      "status": "done",
+      "model": null,
+      "agent": null,
+      "round": 1,
+      "startedAt": "2026-01-15T07:00:00.000Z",
+      "finishedAt": "2026-01-15T07:01:00.000Z",
+      "summary": null,
+      "tokens": null
+    },
+    {
+      "key": "plan",
+      "label": "Plan",
+      "status": "done",
+      "model": "opus",
+      "agent": "planner",
+      "round": 1,
+      "startedAt": "2026-01-15T07:01:00.000Z",
+      "finishedAt": "2026-01-15T07:04:00.000Z",
+      "summary": null,
+      "tokens": {
+        "input": 30000,
+        "output": 1800,
+        "cacheRead": 120000
+      }
+    },
+    {
+      "key": "implement",
+      "label": "Implement",
+      "status": "done",
+      "model": "opus",
+      "agent": "implementer",
+      "round": 1,
+      "startedAt": "2026-01-15T07:04:00.000Z",
+      "finishedAt": "2026-01-15T07:16:00.000Z",
+      "summary": "Added the filter and three tests.",
+      "tokens": {
+        "input": 80000,
+        "output": 8200,
+        "cacheRead": 700000
+      }
+    },
+    {
+      "key": "review",
+      "label": "Review",
+      "status": "done",
+      "model": "opus",
+      "agent": "reviewer",
+      "round": 1,
+      "startedAt": "2026-01-15T07:16:00.000Z",
+      "finishedAt": "2026-01-15T07:20:00.000Z",
+      "summary": "Approved, nothing to fix.",
+      "tokens": {
+        "input": 50000,
+        "output": 2400,
+        "cacheRead": 300000
+      }
+    },
+    {
+      "key": "walkthrough",
+      "label": "Walkthrough",
+      "status": "done",
+      "model": "sonnet",
+      "agent": "walker",
+      "round": 1,
+      "startedAt": "2026-01-15T07:20:00.000Z",
+      "finishedAt": "2026-01-15T07:29:00.000Z",
+      "summary": "2 passed, 0 failed, 0 for a human",
+      "tokens": {
+        "input": 45000,
+        "output": 3900,
+        "cacheRead": 500000
+      }
+    },
+    {
+      "key": "report",
+      "label": "Report",
+      "status": "done",
+      "model": "sonnet",
+      "agent": "reporter",
+      "round": 1,
+      "startedAt": "2026-01-15T07:29:00.000Z",
+      "finishedAt": "2026-01-15T07:32:00.000Z",
+      "summary": null,
+      "tokens": null
+    },
+    {
+      "key": "pr",
+      "label": "Pull request",
+      "status": "pending",
+      "model": null,
+      "agent": null,
+      "round": 1,
+      "startedAt": null,
+      "finishedAt": null,
+      "summary": "Waiting for you to push and open the PR",
+      "tokens": null
+    }
+  ],
+  "commits": [
+    {
+      "sha": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "subject": "feat(DEMO-9): genre filter on the shelf"
+    }
+  ],
+  "files": [
+    {
+      "path": "web/shelf.tsx",
+      "added": 58,
+      "removed": 6
+    }
+  ],
+  "prUrl": null,
+  "prError": null,
+  "artifactUrl": null,
+  "error": null,
+  "iteration": 1,
+  "feedback": [],
+  "history": []
+}

@@ -1,0 +1,159 @@
+// The order a run works in: the steps of its workflow, with Implement to
+// Walkthrough repeating while the walkthrough finds problems. Knows nothing
+// about sandboxes, so the tests can run every path.
+
+const isKind = (kind) => (s) => s.kind === kind;
+
+// The last prose paragraph an agent prints is its verdict.
+export function lastParagraph(stdout, max = 600) {
+  const text = stdout
+    .replace(/<promise>COMPLETE<\/promise>/g, "")
+    .replace(/<(plan|walkthrough|attention)>[\s\S]*?<\/\1>/g, "")
+    .trim();
+  const para = text.split(/\n\s*\n/).filter((p) => p.trim()).pop()?.trim();
+  if (!para) return null;
+  return para.length > max ? `${para.slice(0, max - 1)}…` : para;
+}
+
+const lastTag = (stdout, tag) => [...stdout.matchAll(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "g"))].pop()?.[1]?.trim() || null;
+
+/** { pass, checks, issues } or null when the walker gave nothing readable. */
+export function parseWalkthrough(stdout) {
+  const raw = lastTag(stdout, "walkthrough");
+  if (!raw) return null;
+  try {
+    const j = JSON.parse(raw);
+    const checks = (Array.isArray(j.checks) ? j.checks : [])
+      // A check without a name still counts: dropping a failed one would pass.
+      .map((c) => (c && typeof c === "object" ? c : {}))
+      .map((c) => ({
+        step: (typeof c.step === "string" && c.step.trim() ? c.step : "Unnamed check").slice(0, 300),
+        result: ["pass", "fail", "human"].includes(c.result) ? c.result : "fail",
+        evidence: String(c.evidence ?? "").slice(0, 600),
+      }));
+    const issues = (Array.isArray(j.issues) ? j.issues : []).map((i) => String(i).slice(0, 600));
+    // Nothing was tried, so there is no result to trust.
+    if (!checks.length && !issues.length) return null;
+    // Trust the checks over the agent's own pass flag.
+    return { pass: !checks.some((c) => c.result === "fail") && issues.length === 0, checks, issues };
+  } catch {
+    return null;
+  }
+}
+
+function roundTask({ round, fixRounds, fixList, continuing, builtBefore, hasPlan }) {
+  const how = hasPlan ? " following the plan" : "";
+  if (round > 1) {
+    return `Fix round ${round - 1} of ${fixRounds}. The walkthrough tried the branch and found these problems. Fix each one, with a test where it fits:\n${fixList.map((i) => `- ${i}`).join("\n")}`;
+  }
+  if (!continuing) return `First pass: implement the issue${how}.`;
+  if (!builtBefore) {
+    return `No earlier attempt finished building this issue (it was blocked, stopped or failed before its code was done). Implement the issue${how}, and include every change request in "The owner's change requests" (an answer to a question the earlier attempt asked counts as one).`;
+  }
+  return `The issue was implemented in an earlier attempt and is on this branch. The owner read the report and asked for changes (see "The owner's change requests", the NEW one). Make exactly those changes${how}. If the request needs no code change (for example only a new walkthrough), commit nothing and say so in one line.`;
+}
+
+/**
+ * act: {
+ *   setRound(n), run(step, args) -> { stdout, commits: number },
+ *   finish(step, status, summary), setPlan(text), addFinding(step, text),
+ *   addRound(result),
+ * }
+ * Returns { blocked, ready, shippable }.
+ *   ready: tried on the running app, all passed, and nothing changed since.
+ *   shippable: the same, but steps left for a human are fine.
+ */
+export async function runFlow({ steps, fixRounds, continuing = false, builtBefore = false, act }) {
+  const work = steps.filter((s) => s.kind !== "report");
+  const first = work.findIndex(isKind("implement"));
+  const walkAt = work.findIndex(isKind("walkthrough"));
+  const end = walkAt < 0 ? work.length : walkAt + 1;
+  const rounds = walkAt < 0 ? 1 : fixRounds + 1;
+  const hasPlan = work.some(isKind("plan"));
+  // Steps that asked for the owner. A later round may settle it.
+  const attention = new Set();
+
+  async function other(step) {
+    const { stdout, commits } = await act.run(step, {});
+    const flag = step.kind === "custom" ? lastTag(stdout, "attention") : null;
+    if (flag) attention.add(step.key);
+    else attention.delete(step.key);
+    const verdict = lastParagraph(stdout, step.kind === "custom" ? 2000 : 600);
+    if (step.kind === "custom" && (flag || verdict)) await act.addFinding(step, flag ?? verdict);
+    await act.finish(step, flag ? "failed" : "done", (flag ?? verdict)?.slice(0, 600) ?? null);
+    return commits;
+  }
+
+  async function plan(step) {
+    const { stdout } = await act.run(step, {});
+    const text = lastTag(stdout, "plan");
+    await act.setPlan(text);
+    await act.finish(step, text ? "done" : "failed", text ? null : lastParagraph(stdout));
+  }
+
+  for (const step of work.slice(0, first)) await (step.kind === "plan" ? plan(step) : other(step));
+
+  let fixList = [];
+  let walk = null;
+  let blocked = null;
+  let complete = false;
+  // Commits made after the running app was tried.
+  let changedSince = 0;
+
+  rounds: for (let round = 1; round <= rounds; round++) {
+    await act.setRound(round);
+    walk = null;
+    changedSince = 0;
+    for (const step of work.slice(first, end)) {
+      if (step.kind === "implement") {
+        const { stdout, commits } = await act.run(step, { ROUND_TASK: roundTask({ round, fixRounds, fixList, continuing, builtBefore, hasPlan }) });
+        const said = lastParagraph(stdout);
+        // A change request that needs no code ("walk it again on the phone")
+        // goes on with the code built earlier.
+        if (commits || (round === 1 && continuing && builtBefore)) {
+          await act.finish(step, "done", said ?? (commits ? null : "No code change needed for this request"));
+          continue;
+        }
+        const why = said ?? "The implementer made no commit";
+        // Code from earlier rounds stays; the open problem goes to a human
+        // with a report instead of being thrown away.
+        if (round === 1) blocked = why;
+        await act.finish(step, "failed", round === 1 ? why : `No fix committed: ${why}`);
+        break rounds;
+      }
+      if (step.kind !== "walkthrough") {
+        await other(step);
+        continue;
+      }
+      const { stdout, commits } = await act.run(step, {});
+      changedSince += commits;
+      walk = parseWalkthrough(stdout);
+      if (!walk) {
+        await act.finish(step, "failed", "The walkthrough gave no readable result");
+        await act.addRound({ round, pass: false, checks: [], issues: ["No readable walkthrough result"] });
+        break rounds;
+      }
+      await act.addRound({ round, ...walk });
+      const n = (r) => walk.checks.filter((c) => c.result === r).length;
+      await act.finish(step, walk.pass ? "done" : "failed", `${n("pass")} passed, ${n("fail")} failed, ${n("human")} for a human`);
+      if (!walk.pass) {
+        fixList = walk.issues.length ? walk.issues : walk.checks.filter((c) => c.result === "fail").map((c) => `${c.step}: ${c.evidence}`);
+      }
+    }
+    if (walkAt < 0 || walk?.pass) {
+      complete = true;
+      break;
+    }
+  }
+
+  // What comes after the walkthrough builds on a change that works.
+  for (const step of work.slice(end)) {
+    if (complete) changedSince += await other(step);
+    else await act.finish(step, "skipped", null);
+  }
+
+  const shippable = Boolean(walk?.pass) && !changedSince && !attention.size;
+  // A step left for a human means a person must look before the PR.
+  const ready = shippable && walk.checks.some((c) => c.result === "pass") && !walk.checks.some((c) => c.result === "human");
+  return { blocked, ready, shippable };
+}

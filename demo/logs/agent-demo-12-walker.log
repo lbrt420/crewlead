@@ -1,0 +1,4 @@
+Starting the server
+Server listening on 4000
+GET /api/books/not-an-id
+404 BOOK_NOT_FOUND
