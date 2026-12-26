@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { config, configDir, demo } from "../config.mts";
 import { OwnerAuth, resetOwner } from "./auth.mts";
 
-export function pairingLinks(token, port, publicHost) {
+export function pairingLinks(token: string, port: number, publicHost: string | null): string[] {
   const links = [`http://127.0.0.1:${port}/pair?token=${token}`];
   if (publicHost) links.push(`https://${publicHost}/pair?token=${token}`);
   return links;

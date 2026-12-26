@@ -16,6 +16,9 @@ import { readSettings } from "../settings.mts";
 import { retireRunClone, sweepClones } from "../lib/run-clone.mts";
 import { removeBuildCache } from "../lib/app-build.mts";
 import { reportLines, sweepAged, sweepDocker } from "../lib/cleanup.mts";
+import { asList, dig, errorCode, errorText, isRecord, isString, parseRunRecord } from "../lib/guards.mts";
+import type { CloneFate } from "../lib/run-clone.mts";
+import type { Attempt, IssueSummary, RunRecord, Scope, Ship, StoredPhase, Workflow } from "../types.mts";
 
 const exec = promisify(execFile);
 
@@ -24,14 +27,20 @@ const TEAM_KEY = config.issuePrefix;
 const TMUX_SESSION = "crewlead";
 
 export class LaunchError extends Error {
-  constructor(status, code, message) {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
     super(message);
     this.status = status;
     this.code = code;
   }
 }
 
-async function linear(query, variables) {
+// Linear's answer went wrong in a way no request of ours explains.
+const linearError = () => new LaunchError(502, "linear_error", "Linear returned an error");
+
+/** The "data" of Linear's answer. Its shape is checked by whoever asked. */
+async function linear(query: string, variables: Record<string, unknown>): Promise<unknown> {
   const key = process.env.LINEAR_API_KEY;
   if (!key) throw new LaunchError(503, "linear_not_configured", "LINEAR_API_KEY is not set on the server");
   const res = await fetch(LINEAR_URL, {
@@ -42,10 +51,11 @@ async function linear(query, variables) {
   }).catch(() => {
     throw new LaunchError(502, "linear_unreachable", "Could not reach Linear");
   });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok || body.errors?.length) {
+  const body: unknown = await res.json().catch(() => ({}));
+  const errors = asList(dig(body, "errors"));
+  if (!res.ok || errors.length) {
     const auth = res.status === 401 || res.status === 403;
-    if (body.errors?.some((e) => /^Entity not found: Issue/.test(e.message))) {
+    if (errors.some((e) => /^Entity not found: Issue/.test(String(dig(e, "message"))))) {
       throw new LaunchError(404, "issue_not_found", "The issue was not found in Linear");
     }
     throw new LaunchError(
@@ -54,7 +64,7 @@ async function linear(query, variables) {
       auth ? "Linear rejected the API key" : "Linear returned an error",
     );
   }
-  return body.data;
+  return dig(body, "data");
 }
 
 const ISSUE_FIELDS = `
@@ -63,19 +73,24 @@ const ISSUE_FIELDS = `
   labels { nodes { name } }
 `;
 
-const toSummary = (n) => ({
-  id: n.identifier,
-  title: n.title,
-  url: n.url,
-  status: n.state?.name ?? null,
-  priority: n.priorityLabel ?? null,
-  labels: (n.labels?.nodes ?? []).map((l) => l.name),
-  updatedAt: n.updatedAt,
-});
+const textOrNull = (v: unknown): string | null => (isString(v) ? v : null);
+
+function toSummary(n: unknown): IssueSummary {
+  if (!isRecord(n) || !isString(n.identifier) || !isString(n.title)) throw linearError();
+  return {
+    id: n.identifier,
+    title: n.title,
+    url: textOrNull(n.url),
+    status: textOrNull(dig(n, "state", "name")),
+    priority: textOrNull(n.priorityLabel),
+    labels: asList(dig(n, "labels", "nodes")).map((l) => dig(l, "name")).filter(isString),
+    updatedAt: textOrNull(n.updatedAt),
+  };
+}
 
 // Open issues, newest first. `q` matches the title or an issue number.
-export async function listLinearIssues({ q = "", readyOnly = false } = {}) {
-  const filter = {
+export async function listLinearIssues({ q = "", readyOnly = false }: { q?: string; readyOnly?: boolean } = {}): Promise<IssueSummary[]> {
+  const filter: Record<string, unknown> = {
     team: { key: { eq: TEAM_KEY } },
     // In Progress issues are left out: someone is already on them.
     state: { type: { in: ["backlog", "unstarted"] } },
@@ -95,25 +110,28 @@ export async function listLinearIssues({ q = "", readyOnly = false } = {}) {
     }`,
     { filter },
   );
-  return data.issues.nodes.map(toSummary);
+  const nodes = dig(data, "issues", "nodes");
+  if (!Array.isArray(nodes)) throw linearError();
+  return nodes.map(toSummary);
 }
 
 // Some teams end every issue with steps for people (local paths, "mark In
 // Progress"). They are wrong inside a sandbox, so everything from the
 // configured marker on is cut.
-function stripHumanWorkflow(description) {
+function stripHumanWorkflow(description: string): string {
   const cut = config.humanOnlyMarker ? description.toLowerCase().indexOf(config.humanOnlyMarker.toLowerCase()) : -1;
   return (cut === -1 ? description : description.slice(0, cut)).trim();
 }
 
-async function fetchIssueMarkdown(issueId) {
+async function fetchIssueMarkdown(issueId: string): Promise<{ title: string; markdown: string }> {
   const data = await linear(
     `query($id: String!) { issue(id: $id) { identifier title description url trashed } }`,
     { id: issueId },
   );
-  const issue = data.issue;
-  if (!issue || issue.trashed) throw new LaunchError(404, "issue_not_found", `${issueId} was not found in Linear`);
-  const body = stripHumanWorkflow(issue.description ?? "");
+  const issue = dig(data, "issue");
+  if (!isRecord(issue) || issue.trashed) throw new LaunchError(404, "issue_not_found", `${issueId} was not found in Linear`);
+  if (!isString(issue.identifier) || !isString(issue.title)) throw linearError();
+  const body = stripHumanWorkflow(isString(issue.description) ? issue.description : "");
   return {
     title: issue.title,
     markdown: `# ${issue.identifier} ${issue.title}\n\n${body}\n\nLinear: ${issue.url}\n`,
@@ -124,41 +142,45 @@ async function fetchIssueMarkdown(issueId) {
  * Files an issue in the team's default status, with the label named like the
  * scope when the team has one. `id` is ours, so asking twice never files twice.
  */
-export async function createLinearIssue({ id, title, description, scope }) {
+export async function createLinearIssue({ id, title, description, scope }: { id: string; title: string; description: string; scope: Scope }): Promise<{ id: string; url: string }> {
   const found = await linear(
     `query($team: String!, $label: String!) { teams(filter: { key: { eq: $team } }) { nodes { id labels(filter: { name: { eqIgnoreCase: $label } }) { nodes { id } } } } }`,
     { team: TEAM_KEY, label: scope },
   );
-  const team = found.teams.nodes[0];
-  if (!team) throw new LaunchError(502, "linear_team", `Linear has no team ${TEAM_KEY}`);
-  const input = { id, teamId: team.id, title, description, labelIds: team.labels.nodes.map((l) => l.id) };
-  let issue;
+  const team = asList(dig(found, "teams", "nodes"))[0];
+  if (!isRecord(team) || !isString(team.id)) throw new LaunchError(502, "linear_team", `Linear has no team ${TEAM_KEY}`);
+  const labelIds = asList(dig(team, "labels", "nodes")).map((l) => dig(l, "id")).filter(isString);
+  const input = { id, teamId: team.id, title, description, labelIds };
+  let issue: unknown;
   try {
-    issue = (await linear(`mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { identifier url } } }`, { input })).issueCreate.issue;
+    issue = dig(await linear(`mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { identifier url } } }`, { input }), "issueCreate", "issue");
+    // An answer without the new issue is handled like a lost one.
+    if (!isRecord(issue)) throw linearError();
   } catch (err) {
     // An earlier try may have filed it and only its answer got lost.
-    issue = (await linear(`query($id: String!) { issue(id: $id) { identifier url } }`, { id }).catch(() => null))?.issue;
+    issue = dig(await linear(`query($id: String!) { issue(id: $id) { identifier url } }`, { id }).catch(() => null), "issue");
     if (!issue) throw err;
   }
+  if (!isRecord(issue) || !isString(issue.identifier) || !isString(issue.url)) throw linearError();
   return { id: issue.identifier, url: issue.url };
 }
 
 const QUEUED_GRACE_MS = 2 * 60_000;
 const NO_PID_GRACE_MS = 6 * 60 * 60_000;
 
-export function pidAlive(pid) {
+export function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err.code === "EPERM";
+    return errorCode(err) === "EPERM";
   }
 }
 
 // A run file only says what the agent last wrote. A process killed by OOM,
 // a closed window or a reboot never writes "failed", so liveness is checked
 // here instead of trusting the status.
-export function effectiveRun(run, now = Date.now()) {
+export function effectiveRun(run: RunRecord, now = Date.now()): RunRecord {
   const age = now - Date.parse(run.startedAt ?? "");
   let dead = false;
   if (run.status === "queued") dead = !(age < QUEUED_GRACE_MS);
@@ -170,26 +192,24 @@ export function effectiveRun(run, now = Date.now()) {
     ...run,
     status: "failed",
     error: run.error ?? "The agent process stopped without reporting a result",
-    phases: (run.phases ?? []).map((p) =>
+    phases: (run.phases ?? []).map((p): StoredPhase =>
       p.status === "running" ? { ...p, status: "failed" } : p,
     ),
   };
 }
 
-async function readRuns(runsDir) {
-  const files = await readdir(runsDir).catch(() => []);
-  const runs = [];
+async function readRuns(runsDir: string): Promise<RunRecord[]> {
+  const files = await readdir(runsDir).catch((): string[] => []);
+  const runs: RunRecord[] = [];
   for (const f of files.filter((x) => x.endsWith(".json"))) {
-    try {
-      runs.push(JSON.parse(await readFile(path.join(runsDir, f), "utf8")));
-    } catch {
-      // Half written file; the per issue check below still reads it again.
-    }
+    // Half written file, or not a run; the per issue check below still reads it again.
+    const run = parseRunRecord(await readFile(path.join(runsDir, f), "utf8").catch(() => ""));
+    if (run) runs.push(run);
   }
   return runs;
 }
 
-async function branchExists(repoRoot, branch) {
+async function branchExists(repoRoot: string, branch: string): Promise<boolean> {
   try {
     await exec("git", ["-C", repoRoot, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
     return true;
@@ -200,26 +220,26 @@ async function branchExists(repoRoot, branch) {
 
 // "done" is written before the run's process has closed its sandbox, fetched
 // its branch out of the clone and pushed any auto PR.
-async function stillFinishing(run) {
+async function stillFinishing(run: RunRecord | null): Promise<boolean> {
   if (typeof run?.pid !== "number" || !pidAlive(run.pid)) return false;
   const cmdline = await readFile(`/proc/${run.pid}/cmdline`, "utf8").catch(() => "");
   const args = cmdline.split("\0");
   return args.some((a) => a.endsWith("main.mts")) && args.includes(run.id);
 }
 
-const linkedPaths = () => config.sandbox.linkedPaths ?? [];
+const linkedPaths = (): string[] => config.sandbox.linkedPaths ?? [];
 
 // The per issue package cache of the phone build goes with a leftover clone:
 // a run that died mid build may have left half written packages in it.
-async function dropBuildCache(issueId) {
+async function dropBuildCache(issueId: string): Promise<void> {
   if (!config.phone) return;
-  await removeBuildCache(issueId).catch((err) => console.error(`cleanup: build cache of ${issueId} not removed: ${err?.message ?? err}`));
+  await removeBuildCache(issueId).catch((err: unknown) => console.error(`cleanup: build cache of ${issueId} not removed: ${errorText(err)}`));
 }
 
 // A run that was stopped or died leaves its clone behind, maybe with commits
 // the repo does not have yet. They are fetched out before anything looks at
 // the branch, and the clone goes: the next attempt gets a new one.
-async function retireLeftoverClone(repoRoot, issueId) {
+async function retireLeftoverClone(repoRoot: string, issueId: string): Promise<void> {
   const left = await retireRunClone({ repoRoot, dataDir, issueId, linkedPaths: linkedPaths() });
   if (left.action === "kept") {
     throw new LaunchError(409, "clone_stuck", `The working copy of the last attempt could not be cleared: ${left.reason} Fix that, or delete ${path.join(dataDir, "clones", issueId)} to drop its unsaved commits.`);
@@ -228,8 +248,8 @@ async function retireLeftoverClone(repoRoot, issueId) {
 }
 
 /** The ids of the runs that are queued, running or still closing down. */
-export async function liveRunIds(runsDir) {
-  const live = new Set();
+export async function liveRunIds(runsDir: string): Promise<Set<string>> {
+  const live = new Set<string>();
   for (const run of await readRuns(runsDir)) {
     const now = effectiveRun(run);
     if (now.status === "running" || now.status === "queued" || (await stillFinishing(run))) live.add(run.id);
@@ -241,7 +261,7 @@ export async function liveRunIds(runsDir) {
  * Clears the clones of runs that are no longer alive, saving their commits
  * first. Returns one line per clone: { id, action: "removed" | "kept", reason }.
  */
-export function sweepRunClones({ repoRoot, runsDir, force = false }) {
+export function sweepRunClones({ repoRoot, runsDir, force = false }: { repoRoot: string; runsDir: string; force?: boolean }): Promise<CloneFate[]> {
   return withRunLock(async () => {
     // Asked again for every clone: retiring one takes a while, and a run
     // that started meanwhile must keep the clone it just made.
@@ -258,8 +278,8 @@ export function sweepRunClones({ repoRoot, runsDir, force = false }) {
  * For server start and before each run. Never throws: a cleanup problem must
  * not stop a run. Returns the lines to log.
  */
-export async function sweepLeftovers({ repoRoot, runsDir }) {
-  const lines = [];
+export async function sweepLeftovers({ repoRoot, runsDir }: { repoRoot: string; runsDir: string }): Promise<string[]> {
+  const lines: string[] = [];
   try {
     const clones = await sweepRunClones({ repoRoot, runsDir });
     const ids = [...(await liveRunIds(runsDir))];
@@ -271,31 +291,44 @@ export async function sweepLeftovers({ repoRoot, runsDir }) {
     const aged = await sweepAged({ days: config.sandbox.cleanupDays, live: ids, dataDir, issueIdRe });
     lines.push(...reportLines(docker, aged));
   } catch (err) {
-    lines.push(`could not finish: ${err?.message ?? err}`);
+    lines.push(`could not finish: ${errorText(err)}`);
   }
   return lines;
 }
 
 // One launch at a time inside this process, so two quick clicks cannot both
 // pass the capacity check before either writes its queued file.
-let launching = Promise.resolve();
+let launching: Promise<unknown> = Promise.resolve();
 
 // Run file writes from the merge watcher queue behind launches, so a new
 // attempt written by continueRun is never overwritten by an old run.
-export function withRunLock(fn) {
+export function withRunLock<T>(fn: () => T | Promise<T>): Promise<T> {
   const next = launching.then(fn);
   launching = next.catch(() => {});
   return next;
 }
 
-export function startRun(opts) {
+export interface StartRunOptions {
+  // Left out or null for work agreed in a chat that has no tracker issue: it gets a CHAT number.
+  issueId?: string | null;
+  brief?: string | null;
+  briefOnly?: boolean;
+  title?: string | null;
+  scope?: string | null;
+  workflowId?: string | null;
+  repoRoot: string;
+  runsDir: string;
+  issuesDir: string;
+}
+
+export function startRun(opts: StartRunOptions): Promise<RunRecord> {
   const next = launching.then(() => doStartRun(opts));
   launching = next.catch(() => {});
   return next;
 }
 
-async function nextLocalId(repoRoot, runsDir, issuesDir) {
-  const names = [...(await readdir(runsDir).catch(() => [])), ...(await readdir(issuesDir).catch(() => []))];
+async function nextLocalId(repoRoot: string, runsDir: string, issuesDir: string): Promise<string> {
+  const names = [...(await readdir(runsDir).catch((): string[] => [])), ...(await readdir(issuesDir).catch((): string[] => []))];
   const re = new RegExp(`^${LOCAL_PREFIX}-(\\d+)\\.`);
   let n = Math.max(0, ...names.map((f) => Number(re.exec(f)?.[1] ?? 0))) + 1;
   while (await branchExists(repoRoot, branchFor(`${LOCAL_PREFIX}-${n}`))) n++;
@@ -305,8 +338,8 @@ async function nextLocalId(repoRoot, runsDir, issuesDir) {
 // `brief` is the plan agreed in a chat. Without an issueId it is the whole
 // task; with one it is added to the issue's own text, unless `briefOnly` says
 // the issue was just filed from that same brief.
-async function doStartRun({ issueId, brief = null, briefOnly = false, title: briefTitle = null, scope = null, workflowId = null, repoRoot, runsDir, issuesDir }) {
-  issueId ??= await nextLocalId(repoRoot, runsDir, issuesDir);
+async function doStartRun({ issueId: givenId = null, brief = null, briefOnly = false, title: briefTitle = null, scope = null, workflowId = null, repoRoot, runsDir, issuesDir }: StartRunOptions): Promise<RunRecord> {
+  const issueId = givenId ?? (await nextLocalId(repoRoot, runsDir, issuesDir));
   const workflow = await new WorkflowStore(dataDir).find(workflowId);
 
   const active = (await readRuns(runsDir)).map((r) => effectiveRun(r)).filter(
@@ -321,7 +354,7 @@ async function doStartRun({ issueId, brief = null, briefOnly = false, title: bri
     throw new LaunchError(409, "at_capacity", `${active.length} of ${maxAgents} agents busy. Raise the limit in Settings or wait.`);
   }
   const branch = branchFor(issueId);
-  const earlier = await readFile(path.join(runsDir, `${issueId}.json`), "utf8").then((text) => JSON.parse(text)).catch(() => null);
+  const earlier = await readFile(path.join(runsDir, `${issueId}.json`), "utf8").then(parseRunRecord, () => null);
   if (await stillFinishing(earlier)) {
     throw new LaunchError(409, "still_finishing", `${issueId} is still closing its sandbox. Try again in a minute.`);
   }
@@ -333,14 +366,16 @@ async function doStartRun({ issueId, brief = null, briefOnly = false, title: bri
 
   const issue = briefOnly || issueId.startsWith(`${LOCAL_PREFIX}-`) ? null : await fetchIssueMarkdown(issueId);
   // The agreed title carries the scope tag the later steps read.
-  const title = briefTitle ?? issue.title;
+  // Work without a tracker issue has only what the chat agreed on.
+  if (!issue && (!brief || briefTitle === null)) throw new LaunchError(400, "no_task", `${issueId} has no tracker issue, so it needs a title and a brief`);
+  const title = briefTitle ?? issue?.title ?? issueId;
   const markdown = !brief
-    ? issue.markdown
+    ? (issue?.markdown ?? "")
     : `# ${issueId} ${title}\n\n## Agreed with the owner (this wins over the issue text)\n\n${brief}\n${issue ? `\n## The issue\n\n${issue.markdown.replace(/^# .*\n/, "")}` : ""}`;
   await mkdir(issuesDir, { recursive: true });
   await writeFile(path.join(issuesDir, `${issueId}.md`), markdown);
 
-  const run = {
+  const run: RunRecord = {
     id: issueId,
     title,
     scope: scope ?? scopeOf(title),
@@ -384,7 +419,7 @@ async function doStartRun({ issueId, brief = null, briefOnly = false, title: bri
 
 // Each run gets its own tmux window so it can be watched over SSH with
 // `tmux attach -t crewlead`. The window stays open after exit to read errors.
-async function launchInTmux(issueId, flag) {
+async function launchInTmux(issueId: string, flag: "--from-run" | "--continue"): Promise<void> {
   const hasSession = await exec("tmux", ["has-session", "-t", TMUX_SESSION]).then(
     () => true,
     () => false,
@@ -406,7 +441,16 @@ export const FEEDBACK_MAX = 4000;
 // with the earlier commits, plan and report as the starting point. The workflow
 // is the one the run used. `steps` names the ones this attempt needs, picked by
 // the lead; without it only a plan that is there already is left out.
-export function continueRun(opts) {
+export interface ContinueRunOptions {
+  issueId: string;
+  text: string;
+  steps?: string[] | null;
+  repoRoot: string;
+  runsDir: string;
+  ship?: Ship | null;
+}
+
+export function continueRun(opts: ContinueRunOptions): Promise<RunRecord> {
   const next = launching.then(() => doContinueRun(opts));
   launching = next.catch(() => {});
   return next;
@@ -414,7 +458,7 @@ export function continueRun(opts) {
 
 // Runs from before workflows: the full feature, with the models they used.
 // Their phases keep only the short model name ("opus").
-function workflowFromPhases(phases) {
+function workflowFromPhases(phases: StoredPhase[]): Workflow {
   const steps = FULL_FEATURE.steps.map((s) => {
     const short = phases.find((p) => p.key === s.kind)?.model;
     return { ...s, model: MODELS.find((m) => m.short === short)?.id ?? s.model };
@@ -422,14 +466,11 @@ function workflowFromPhases(phases) {
   return { ...FULL_FEATURE, steps };
 }
 
-async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, ship = null }) {
+async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, ship = null }: ContinueRunOptions): Promise<RunRecord> {
   const file = path.join(runsDir, `${issueId}.json`);
-  let prev;
-  try {
-    prev = effectiveRun(JSON.parse(await readFile(file, "utf8")));
-  } catch {
-    throw new LaunchError(404, "run_not_found", `No run for ${issueId}`);
-  }
+  const stored = parseRunRecord(await readFile(file, "utf8").catch(() => ""));
+  if (!stored) throw new LaunchError(404, "run_not_found", `No run for ${issueId}`);
+  const prev = effectiveRun(stored);
   if (!FINISHED.has(prev.status)) {
     throw new LaunchError(409, "already_running", `${issueId} is still running`);
   }
@@ -439,7 +480,8 @@ async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, s
     throw new LaunchError(409, "still_finishing", `${issueId} is still closing its sandbox. Try again in a minute.`);
   }
   await retireLeftoverClone(repoRoot, issueId);
-  if (!(await branchExists(repoRoot, prev.branch))) {
+  const branch = prev.branch;
+  if (!branch || !(await branchExists(repoRoot, branch))) {
     throw new LaunchError(404, "branch_missing", `Branch ${prev.branch} no longer exists`);
   }
   if (!(await stat(path.join(dataDir, "issues", `${issueId}.md`)).catch(() => null))) {
@@ -455,7 +497,7 @@ async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, s
 
   const workflow = prev.workflow ?? workflowFromPhases(prev.phases ?? []);
   const iteration = (prev.iteration ?? 1) + 1;
-  const history = [
+  const history: Attempt[] = [
     ...(prev.history ?? []),
     {
       iteration: prev.iteration ?? 1,
@@ -465,18 +507,18 @@ async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, s
       prUrl: prev.prUrl ?? null,
     },
   ];
-  let skip;
+  let skip: string[];
   try {
     skip = stepsToSkip(workflow, steps, { built: wasBuilt({ commits: prev.commits, history }), plan: prev.plan });
   } catch (err) {
-    throw new LaunchError(400, "bad_steps", err.message);
+    throw new LaunchError(400, "bad_steps", errorText(err));
   }
   const at = new Date().toISOString();
-  const run = {
+  const run: RunRecord = {
     id: issueId,
     title: prev.title,
     scope: prev.scope,
-    branch: prev.branch,
+    branch,
     base: prev.base ?? baseRef,
     // Until the new attempt records its own, the last one's still describes the branch.
     baseSha: prev.baseSha ?? null,
@@ -527,13 +569,9 @@ async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, s
 // Stop sends SIGTERM to the run process; its handler marks the run "stopped",
 // closes the sandbox and removes the run's Mongo and Redis. The pid is checked
 // against /proc first so a reused pid can never kill an unrelated process.
-export async function stopRun({ issueId, runsDir }) {
-  let run;
-  try {
-    run = JSON.parse(await readFile(path.join(runsDir, `${issueId}.json`), "utf8"));
-  } catch {
-    throw new LaunchError(404, "run_not_found", `No run for ${issueId}`);
-  }
+export async function stopRun({ issueId, runsDir }: { issueId: string; runsDir: string }): Promise<{ stopping: true }> {
+  const run = parseRunRecord(await readFile(path.join(runsDir, `${issueId}.json`), "utf8").catch(() => ""));
+  if (!run) throw new LaunchError(404, "run_not_found", `No run for ${issueId}`);
   if (run.status !== "running" || typeof run.pid !== "number" || !pidAlive(run.pid)) {
     throw new LaunchError(409, "not_running", `${issueId} is not running`);
   }

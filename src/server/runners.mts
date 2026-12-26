@@ -7,6 +7,42 @@
  */
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import path from "node:path";
+import { errorCode, errorText } from "../lib/guards.mts";
+import type { Runner, RunnerGuard, RunnerList, StopOutcome } from "../types.mts";
+
+/** A process of this user, as /proc describes it. */
+export interface Proc {
+  pid: number;
+  ppid: number;
+  // Start time in clock ticks since boot, as text: with the pid it names one program for good.
+  ticks: string;
+  startedAt: string;
+  argv: string[];
+}
+
+/** What a command is, in the owner's words. */
+interface Described {
+  kind: string;
+  label: string;
+  detail?: string;
+}
+
+/** A runner before it has an id: the topmost process and everything under it. */
+interface Grouped extends Described {
+  pid: number;
+  startedAt: string;
+  pids: number[];
+}
+
+interface Identified extends Grouped {
+  id: string;
+  guard: RunnerGuard;
+}
+
+export interface RunnerOptions {
+  agentAvd?: string | null;
+  self?: number;
+}
 
 // Linux reports process start times in these ticks on every common platform.
 const TICKS_PER_SECOND = 100;
@@ -26,20 +62,20 @@ const HELPER = /(^|[^a-z])mcp([^a-z]|$)|modelcontextprotocol|language-?server|ts
 const VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists", "--max-old-space-size", "-C", "--conditions", "--title", "-W", "-X"]);
 const INLINE_CODE = new Set(["-e", "--eval", "-p", "--print", "-c"]);
 
-const base = (s) => path.basename(s ?? "").replace(/\.(js|mjs|cjs|exe)$/, "");
-const join = (...parts) => parts.filter(Boolean).join(" ");
-const helper = { kind: "helper", label: "" };
+const base = (s: string | undefined) => path.basename(s ?? "").replace(/\.(js|mjs|cjs|exe)$/, "");
+const join = (...parts: (string | undefined)[]) => parts.filter(Boolean).join(" ");
+const helper: Described = { kind: "helper", label: "" };
 
 // Words after a command can be passwords or connection strings, so only known
 // verbs and script files are ever shown.
 const VERB = /^(dev|start|serve|server|run|build|watch|test|preview|up)$/;
 const SCRIPT = /^[\w./@-]{1,80}\.(m?[jt]sx?|c[jt]s|py|rb|php)$/;
-const isScript = (arg) => SCRIPT.test(arg ?? "") && !arg.startsWith("-");
-const scriptName = (arg) => (path.isAbsolute(arg) ? path.basename(arg) : arg);
-const shown = (arg) => (VERB.test(arg ?? "") ? arg : isScript(arg) ? scriptName(arg) : "");
-const plainName = (arg) => (/^[\w.:@/-]{1,60}$/.test(arg ?? "") && !arg.startsWith("-") && !arg.includes("://") ? arg : "");
+const isScript = (arg: string | undefined): arg is string => arg !== undefined && SCRIPT.test(arg) && !arg.startsWith("-");
+const scriptName = (arg: string) => (path.isAbsolute(arg) ? path.basename(arg) : arg);
+const shown = (arg: string | undefined) => (arg !== undefined && VERB.test(arg) ? arg : isScript(arg) ? scriptName(arg) : "");
+const plainName = (arg: string | undefined) => (arg !== undefined && /^[\w.:@/-]{1,60}$/.test(arg) && !arg.startsWith("-") && !arg.includes("://") ? arg : "");
 
-function packageCommand(name, rest) {
+function packageCommand(name: string, rest: string[]): Described | null {
   // Skips global flags such as --prefix <dir>.
   const at = rest.findIndex((a) => ["run", "start", "exec", "test", "dev", "x"].includes(a));
   if (at < 0) return null;
@@ -50,7 +86,7 @@ function packageCommand(name, rest) {
   return { kind: "server", label: join(name, verb, plainName(first)) };
 }
 
-function runPackage(command, words) {
+function runPackage(command: string, words: string[]): Described {
   const rest = words.filter((w, i) => !(["-y", "--yes", "--"].includes(w) && words.slice(0, i).every((b) => b.startsWith("-"))));
   const name = plainName(rest[0]);
   if (HELPER.test(name)) return helper;
@@ -58,7 +94,7 @@ function runPackage(command, words) {
 }
 
 /** What a command is, in the words the owner would type, or null. */
-export function describe(argv) {
+export function describe(argv: string[]): Described | null {
   // npm rewrites its own title into one string.
   const args = (argv.length === 1 || /^(npm|pnpm|yarn) /.test(argv[0] ?? "") ? argv.join(" ").split(/\s+/) : argv).filter(Boolean);
   if (!args.length) return null;
@@ -111,20 +147,21 @@ export function describe(argv) {
  * Processes to runners. A runner is the topmost known command of a chain, so
  * `npm run dev` is one entry and not also the shell, next and its workers.
  */
-export function groupRunners(procs) {
+export function groupRunners(procs: Proc[]): Grouped[] {
   const byPid = new Map(procs.map((p) => [p.pid, p]));
-  const known = new Map();
+  const known = new Map<number, Described>();
   for (const p of procs) {
     const what = describe(p.argv);
     if (what) known.set(p.pid, what);
   }
-  const rootOf = new Map();
-  const root = (pid) => {
-    if (rootOf.has(pid)) return rootOf.get(pid);
+  const rootOf = new Map<number, number | null>();
+  const root = (pid: number): number | null => {
+    const seen = rootOf.get(pid);
+    if (seen !== undefined) return seen;
     // Guards against a loop when a pid is reused while we read.
     rootOf.set(pid, null);
     const p = byPid.get(pid);
-    let found = null;
+    let found: number | null = null;
     if (p) {
       const parent = byPid.get(p.ppid);
       found = parent ? root(parent.pid) : null;
@@ -134,31 +171,36 @@ export function groupRunners(procs) {
     rootOf.set(pid, found);
     return found;
   };
-  const runners = new Map();
+  const runners = new Map<number, Grouped>();
   for (const p of procs) {
     const top = root(p.pid);
     if (top === null) continue;
-    if (!runners.has(top)) {
+    let runner = runners.get(top);
+    if (!runner) {
       const r = byPid.get(top);
-      runners.set(top, { pid: top, ...known.get(top), startedAt: r.startedAt, pids: [] });
+      const what = known.get(top);
+      // A root is always a known command of a process in the list.
+      if (!r || !what) continue;
+      runner = { pid: top, ...what, startedAt: r.startedAt, pids: [] };
+      runners.set(top, runner);
     }
-    runners.get(top).pids.push(p.pid);
+    runner.pids.push(p.pid);
   }
   return [...runners.values()].filter((r) => r.kind !== "helper");
 }
 
 /** Listening ports by socket inode, from the text of /proc/net/tcp{,6}. */
-export function listeningPorts(text) {
-  const ports = new Map();
+export function listeningPorts(text: string): Map<string, number> {
+  const ports = new Map<string, number>();
   for (const line of text.split("\n").slice(1)) {
     const f = line.trim().split(/\s+/);
-    if (f[3] === "0A") ports.set(f[9], Number.parseInt(f[1].split(":").at(-1), 16));
+    if (f[3] === "0A") ports.set(f[9], Number.parseInt(f[1].split(":").at(-1) ?? "", 16));
   }
   return ports;
 }
 
 /** Folder name, path inside it and branch of the git checkout around `dir`. */
-export async function checkoutOf(dir) {
+export async function checkoutOf(dir: string): Promise<{ folder: string; inside: string; branch: string | null } | null> {
   for (let at = dir; at; at = path.dirname(at)) {
     const dotGit = path.join(at, ".git");
     const info = await stat(dotGit).catch(() => null);
@@ -176,12 +218,12 @@ export async function checkoutOf(dir) {
   return null;
 }
 
-async function readProcesses() {
-  const uid = process.getuid();
+async function readProcesses(): Promise<Proc[]> {
+  const uid = process.getuid?.();
   const boot = Number((await readFile("/proc/stat", "utf8")).match(/^btime (\d+)$/m)?.[1]);
   const pids = (await readdir("/proc")).filter((n) => /^\d+$/.test(n));
   const all = await Promise.all(
-    pids.map(async (pid) => {
+    pids.map(async (pid): Promise<Proc | null> => {
       try {
         const dir = `/proc/${pid}`;
         if ((await stat(dir)).uid !== uid) return null;
@@ -201,16 +243,17 @@ async function readProcesses() {
       }
     }),
   );
-  return all.filter(Boolean);
+  return all.filter((p) => p !== null);
 }
 
-async function portsOf(pids, listening) {
-  const found = new Set();
+async function portsOf(pids: number[], listening: Map<string, number>): Promise<number[]> {
+  const found = new Set<number>();
   await Promise.all(
     pids.map(async (pid) => {
-      const fds = await readdir(`/proc/${pid}/fd`).catch(() => []);
+      const fds = await readdir(`/proc/${pid}/fd`).catch((): string[] => []);
       for (const fd of fds) {
-        const port = listening.get((await readlink(`/proc/${pid}/fd/${fd}`).catch(() => "")).match(/^socket:\[(\d+)\]$/)?.[1]);
+        const inode = (await readlink(`/proc/${pid}/fd/${fd}`).catch(() => "")).match(/^socket:\[(\d+)\]$/)?.[1];
+        const port = inode === undefined ? undefined : listening.get(inode);
         if (port && port < FIRST_EPHEMERAL_PORT) found.add(port);
       }
     }),
@@ -220,7 +263,7 @@ async function portsOf(pids, listening) {
 
 // Told from the command and not from the run's state: a run still pushes, opens
 // its PR and cleans up after it is marked done, and starts before it has a pid.
-const isAgentRun = ({ argv }) => argv.some((a) => /(^|\/)src\/main\.mts$/.test(a)) || /^npm run agent( |$)/.test(argv.join(" "));
+const isAgentRun = ({ argv }: Pick<Proc, "argv">) => argv.some((a) => /(^|\/)src\/main\.mts$/.test(a)) || /^npm run agent( |$)/.test(argv.join(" "));
 
 /**
  * Runners with an id and a guard: why it is never stopped from a chat. It is
@@ -228,25 +271,25 @@ const isAgentRun = ({ argv }) => argv.some((a) => /(^|\/)src\/main\.mts$/.test(a
  * cleans up). The agents' phone is started apart from the run that uses it, so
  * it is guarded while any run is alive.
  */
-export function identify(procs, { agentAvd = null, self = process.pid } = {}) {
+export function identify(procs: Proc[], { agentAvd = null, self = process.pid }: RunnerOptions = {}): Identified[] {
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const agentsAtWork = procs.some(isAgentRun);
-  const guardOf = ({ kind, detail, pids }) => {
+  const guardOf = ({ kind, detail, pids }: Grouped): RunnerGuard => {
     if (pids.includes(self)) return "portal";
-    if (pids.some((pid) => isAgentRun(byPid.get(pid)))) return "agents";
+    if (pids.some((pid) => isAgentRun(byPid.get(pid) ?? { argv: [] }))) return "agents";
     return agentsAtWork && agentAvd && kind === "emulator" && detail === agentAvd.replaceAll("_", " ") ? "agents" : null;
   };
   // Pid plus raw start time: a reused pid is never mistaken for the old
   // program, and unlike the clock time it does not shift when the clock is set.
-  return groupRunners(procs).map((r) => ({ ...r, id: `${r.pid}-${byPid.get(r.pid).ticks}`, guard: guardOf(r) }));
+  return groupRunners(procs).map((r) => ({ ...r, id: `${r.pid}-${byPid.get(r.pid)?.ticks}`, guard: guardOf(r) }));
 }
 
-async function scan(options) {
+async function scan(options?: RunnerOptions): Promise<Runner[]> {
   const runners = identify(await readProcesses(), options);
   const tcp = await Promise.all(["/proc/net/tcp", "/proc/net/tcp6"].map((f) => readFile(f, "utf8").catch(() => "")));
   const listening = new Map(tcp.flatMap((t) => [...listeningPorts(t)]));
   const full = await Promise.all(
-    runners.map(async ({ id, guard, pid, pids, kind, label, detail, startedAt }) => {
+    runners.map(async ({ id, guard, pid, pids, kind, label, detail, startedAt }): Promise<Runner | null> => {
       const cwd = await readlink(`/proc/${pid}/cwd`).catch(() => null);
       const checkout = kind === "emulator" || !cwd ? null : await checkoutOf(cwd);
       // Tools outside any project are not the owner's dev work.
@@ -254,19 +297,19 @@ async function scan(options) {
       return { id, guard, kind, label, detail: detail ?? "", ...checkout, startedAt, ports: kind === "emulator" ? [] : await portsOf(pids, listening) };
     }),
   );
-  return full.filter(Boolean).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  return full.filter((r) => r !== null).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 }
 
-let pending = null;
+let pending: Promise<Runner[]> | null = null;
 
 /** { supported, runners }. Several open pages share one look at the system. */
-export async function listRunners(options) {
+export async function listRunners(options?: RunnerOptions): Promise<RunnerList> {
   if (process.platform !== "linux") return { supported: false, runners: [] };
   pending ??= scan(options).finally(() => (pending = null));
   return { supported: true, runners: await pending };
 }
 
-async function stillRuns({ pid, ticks }) {
+async function stillRuns({ pid, ticks }: Pick<Proc, "pid" | "ticks">): Promise<boolean> {
   const line = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
   const f = line.slice(line.lastIndexOf(")") + 2).split(" ");
   return f[19] === ticks && f[0] !== "Z";
@@ -277,12 +320,12 @@ async function stillRuns({ pid, ticks }) {
  * a program that ignores it may be saving something. Returns, per id:
  * stopped, gone (ended before), still_running, portal or agents.
  */
-export async function stopRunners(ids, options) {
+export async function stopRunners(ids: string[], options?: RunnerOptions): Promise<Record<string, StopOutcome>> {
   const procs = await readProcesses();
   const byPid = new Map(procs.map((p) => [p.pid, p]));
   const found = new Map(identify(procs, options).map((r) => [r.id, r]));
-  const outcome = {};
-  const asked = [];
+  const outcome: Record<string, StopOutcome> = {};
+  const asked: [string, Proc[]][] = [];
   for (const id of ids) {
     const runner = found.get(id);
     if (!runner || runner.guard) {
@@ -293,10 +336,10 @@ export async function stopRunners(ids, options) {
       try {
         process.kill(pid, "SIGTERM");
       } catch (err) {
-        if (err.code !== "ESRCH") console.error(`stop ${pid}: ${err.message}`);
+        if (errorCode(err) !== "ESRCH") console.error(`stop ${pid}: ${errorText(err)}`);
       }
     }
-    asked.push([id, runner.pids.map((pid) => byPid.get(pid))]);
+    asked.push([id, runner.pids.flatMap((pid) => byPid.get(pid) ?? [])]);
   }
   const deadline = Date.now() + STOP_WAIT_MS;
   await Promise.all(

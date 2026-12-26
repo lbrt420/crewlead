@@ -1,5 +1,7 @@
 // The Changes tab in demo mode: one file that grows a line every few seconds.
 
+import type { RunRecord } from "../types.mts";
+
 const LINES = [
   "export async function getBook(req, res) {",
   "  const id = Number(req.params.id);",
@@ -16,11 +18,11 @@ const LINES = [
 ];
 const EVERY_MS = 3_000;
 
-export async function demoChanges(run, file, startedAt) {
+export async function demoChanges(run: RunRecord, file: string | null, startedAt: number) {
   const live = run.status === "running";
   const step = Math.floor((Date.now() - startedAt) / EVERY_MS);
   const grown = live ? 3 + (step % (LINES.length - 2)) : LINES.length;
-  const files = run.files.map((f, i) => ({ ...f, ...(i ? {} : { added: grown, removed: 2 }), binary: false, editedAt: live ? new Date(i ? startedAt : startedAt + step * EVERY_MS).toISOString() : null }));
+  const files = (run.files ?? []).map((f, i) => ({ ...f, ...(i ? {} : { added: grown, removed: 2 }), binary: false, editedAt: live ? new Date(i ? startedAt : startedAt + step * EVERY_MS).toISOString() : null }));
   if (!file) return { live, total: files.length, files };
   const f = files.find((x) => x.path === file);
   if (!f) return { patch: "", cut: false };

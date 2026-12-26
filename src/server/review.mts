@@ -6,52 +6,90 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { config } from "../config.mts";
+import { asList, dig, failureText, isRecord, isString } from "../lib/guards.mts";
 
 const exec = promisify(execFile);
 const [OWNER, REPO] = config.github.split("/");
+
+interface PrCheck {
+  name: string;
+  done: boolean;
+  ok: boolean;
+}
+
+/** An open review thread, by its first comment. */
+interface Thread {
+  id: string;
+  path: string;
+  line: number | null;
+  author: string;
+  body: string;
+}
+
+export interface MergeAnswer {
+  status: "merged" | "wait" | "stopped" | "comments";
+  reason?: string | null;
+}
+
+// gh printed something this file cannot read. Never a reason to merge.
+const unreadable = (what: string) => new Error(`unexpected gh output: ${what}`);
 const BASE = config.baseBranch;
 // { "login": "...", "name": "..." }: the bot whose comments agents may fix.
 const BOT = config.reviewBot;
-const isBotCheck = (c) => BOT !== null && c.name.toLowerCase().includes(BOT.name.toLowerCase());
+const isBotCheck = (c: PrCheck) => BOT !== null && c.name.toLowerCase().includes(BOT.name.toLowerCase());
 const MAX_COMMENT = 3000;
 const MAX_TOTAL = 24000;
 
 export class ReviewError extends Error {
-  constructor(status, code, message) {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
     super(message);
     this.status = status;
     this.code = code;
   }
 }
 
-export function prNumberOf(url) {
+export function prNumberOf(url: string | null | undefined): number | null {
   const head = `https://github.com/${config.github}/pull/`;
   const n = url?.startsWith(head) ? url.slice(head.length) : "";
   return /^\d+$/.test(n) ? Number(n) : null;
 }
 
-const gh = async (args, cwd) =>
+const gh = async (args: string[], cwd: string): Promise<string> =>
   (await exec("gh", args, { cwd, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 })).stdout;
 
-async function threads(n, cwd) {
+async function threads(n: number, cwd: string): Promise<Thread[]> {
   const query = `query($n:Int!){repository(owner:"${OWNER}",name:"${REPO}"){pullRequest(number:$n){
     reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved isOutdated path line comments(first:1){nodes{author{login} body}}}}}}}`;
-  const out = JSON.parse(await gh(["api", "graphql", "-F", `n=${n}`, "-f", `query=${query}`], cwd));
-  const all = out.data.repository.pullRequest.reviewThreads;
+  const out: unknown = JSON.parse(await gh(["api", "graphql", "-F", `n=${n}`, "-f", `query=${query}`], cwd));
+  const all = dig(out, "data", "repository", "pullRequest", "reviewThreads");
+  const nodes = dig(all, "nodes");
+  // A thread list that cannot be read must not pass for "no open threads".
+  if (!isRecord(all) || !Array.isArray(nodes)) throw unreadable("no review threads");
   // Past 100 threads some open ones would go unseen: refuse instead.
-  if (all.pageInfo.hasNextPage) throw new ReviewError(409, "too_many_threads", `PR #${n} has over 100 review threads`);
-  return all.nodes
+  if (dig(all, "pageInfo", "hasNextPage")) throw new ReviewError(409, "too_many_threads", `PR #${n} has over 100 review threads`);
+  return nodes
+    .map((t: unknown) => {
+      if (!isRecord(t) || !isString(t.id)) throw unreadable("a review thread without an id");
+      return t;
+    })
     .filter((t) => !t.isResolved && !t.isOutdated)
-    .map((t) => ({ id: t.id, path: t.path, line: t.line, author: t.comments.nodes[0]?.author?.login ?? "", body: t.comments.nodes[0]?.body ?? "" }));
+    .map((t) => {
+      const first = asList(dig(t, "comments", "nodes"))[0];
+      const author = dig(first, "author", "login");
+      const body = dig(first, "body");
+      return { id: String(t.id), path: String(t.path ?? ""), line: typeof t.line === "number" ? t.line : null, author: isString(author) ? author : "", body: isString(body) ? body : "" };
+    });
 }
 
 // Only the review bot writes the agents' task: anyone else who can comment
 // on the PR must not. Other people's threads still block the merge.
-const fromBot = (t) => BOT !== null && t.author === BOT.login && t.body.trim();
+const fromBot = (t: Thread) => BOT !== null && t.author === BOT.login && t.body.trim();
 
 // CodeRabbit writes HTML around its text; the agent needs the words, and the
 // "Prompt for AI agents" block inside <details> is the most useful part.
-function clean(body) {
+function clean(body: string): string {
   return body
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<picture>[\s\S]*?<\/picture>/g, "")
@@ -62,21 +100,27 @@ function clean(body) {
     .slice(0, MAX_COMMENT);
 }
 
-export async function pullState(n, cwd) {
-  const raw = JSON.parse(
+export async function pullState(n: number, cwd: string): Promise<{ state: string; base: string; head: string; sha: string; checks: PrCheck[] }> {
+  const raw: unknown = JSON.parse(
     await gh(["pr", "view", String(n), "--json", "state,baseRefName,mergeStateStatus,statusCheckRollup,headRefName,headRefOid"], cwd),
   );
-  const checks = (raw.statusCheckRollup ?? []).map((c) => ({
-    name: c.name ?? c.context ?? "check",
-    // CheckRun has status/conclusion, StatusContext has state.
-    done: c.status ? c.status === "COMPLETED" : !["PENDING", "EXPECTED"].includes(c.state),
-    ok: c.status ? ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion) : c.state === "SUCCESS",
-  }));
+  if (!isRecord(raw) || !isString(raw.state) || !isString(raw.baseRefName) || !isString(raw.headRefName) || !isString(raw.headRefOid)) throw unreadable(`PR #${n}`);
+  const checks = asList(raw.statusCheckRollup).map((check): PrCheck => {
+    // A check that cannot be read counts as not done, so nothing merges past it.
+    const c = isRecord(check) ? check : { state: "PENDING" };
+    const name = c.name ?? c.context;
+    return {
+      name: isString(name) ? name : "check",
+      // CheckRun has status/conclusion, StatusContext has state.
+      done: c.status ? c.status === "COMPLETED" : c.state !== "PENDING" && c.state !== "EXPECTED",
+      ok: c.status ? c.conclusion === "SUCCESS" || c.conclusion === "NEUTRAL" || c.conclusion === "SKIPPED" : c.state === "SUCCESS",
+    };
+  });
   return { state: raw.state, base: raw.baseRefName, head: raw.headRefName, sha: raw.headRefOid, checks };
 }
 
 // The change request handed to the agents: every open CodeRabbit thread.
-export async function reviewRequest(n, cwd) {
+export async function reviewRequest(n: number, cwd: string): Promise<{ text: string; count: number; threadIds: string[] }> {
   if (!BOT) throw new ReviewError(409, "no_review_bot", "No review bot is set in config.json");
   const pr = await pullState(n, cwd);
   if (pr.state !== "OPEN") throw new ReviewError(409, "pr_closed", `PR #${n} is ${pr.state.toLowerCase()}`);
@@ -105,8 +149,8 @@ export async function reviewRequest(n, cwd) {
 // `sha` is what the agents pushed: only that exact commit may merge.
 // `sent` are the threads the agents were given; one still open is a comment
 // they judged wrong (their reason is in the run), so it does not block.
-export async function tryMerge(n, cwd, { sha, sent = [] }) {
-  if (!/^[0-9a-f]{40}$/.test(sha ?? "")) return { status: "stopped", reason: "No pushed commit recorded" };
+export async function tryMerge(n: number, cwd: string, { sha, sent = [] }: { sha?: string; sent?: string[] }): Promise<MergeAnswer> {
+  if (sha === undefined || !/^[0-9a-f]{40}$/.test(sha)) return { status: "stopped", reason: "No pushed commit recorded" };
   const pr = await pullState(n, cwd);
   if (pr.state === "MERGED") return { status: pr.sha === sha ? "merged" : "stopped", reason: pr.sha === sha ? null : "Merged by hand with other commits" };
   if (pr.state !== "OPEN") return { status: "stopped", reason: `PR #${n} was ${pr.state.toLowerCase()}` };
@@ -124,7 +168,7 @@ export async function tryMerge(n, cwd, { sha, sent = [] }) {
     // GitHub refuses if the head moved since the checks above.
     await gh(["pr", "merge", String(n), "--merge", "--match-head-commit", sha], cwd);
   } catch (err) {
-    return { status: "stopped", reason: `Merge refused: ${String(err?.stderr || err?.message).split("\n")[0]}` };
+    return { status: "stopped", reason: `Merge refused: ${failureText(err).split("\n")[0]}` };
   }
   return { status: "merged" };
 }
