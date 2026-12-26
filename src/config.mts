@@ -148,7 +148,10 @@ export function egressProblems(egress: unknown): string[] {
 
 const isMount = (v: unknown): v is { host: string; sandbox: string } => isRecord(v) && isString(v.host) && isString(v.sandbox);
 const isMountList = (v: unknown): v is { host: string; sandbox: string }[] => Array.isArray(v) && v.every(isMount);
-const isEnvMap = (v: unknown): v is Record<string, string> => isRecord(v) && Object.values(v).every(isString);
+// These were never checked before, so a file may hold a number as text.
+const isScalar = (v: unknown): v is string | number | boolean => isString(v) || isNumber(v) || isBoolean(v);
+const isEnvMap = (v: unknown): v is Record<string, string | number | boolean> => isRecord(v) && Object.values(v).every(isScalar);
+const isCount = (v: unknown): v is number | string => isNumber(v) || (isString(v) && v.trim() !== "" && Number.isFinite(Number(v)));
 const isReviewBot = (v: unknown): v is { login: string; name: string } => isRecord(v) && isString(v.login) && isString(v.name);
 
 /** Reads config.json's parsed content. Throws with every problem it found. */
@@ -162,11 +165,11 @@ export function checkConfig(raw: unknown): Config {
     problems.push(`"${key}" is missing or not valid`);
     return "";
   };
-  // A key the code reads without checking it again. Left out, or null where
-  // that means "none", gives the fallback.
-  const field = <T, F>(from: Record<string, unknown>, key: string, name: string, is: (v: unknown) => v is T, what: string, fallback: F, nullIsNone = true): T | F => {
+  // A key the code reads without checking it again. Left out, null or false
+  // gives the fallback: files written before these checks switch things off so.
+  const field = <T, F>(from: Record<string, unknown>, key: string, name: string, is: (v: unknown) => v is T, what: string, fallback: F): T | F => {
     const value = from[key];
-    if (value === undefined || (nullIsNone && value === null)) return fallback;
+    if (value === undefined || value === null || value === false) return fallback;
     if (is(value)) return value;
     problems.push(`"${name}" must be ${what}`);
     return fallback;
@@ -192,14 +195,16 @@ export function checkConfig(raw: unknown): Config {
   }
   const egress = readEgress(rawSandbox.egress, problems);
   const limits = readLimits(rawSandbox, problems);
-  const inSandbox = <T, F>(key: string, is: (v: unknown) => v is T, what: string, fallback: F, nullIsNone = false) => field(rawSandbox, key, `sandbox.${key}`, is, what, fallback, nullIsNone);
+  const inSandbox = <T, F>(key: string, is: (v: unknown) => v is T, what: string, fallback: F) => field(rawSandbox, key, `sandbox.${key}`, is, what, fallback);
 
   const phone: PhoneConfig | null = field(top, "phone", "phone", isRecord, "an object or null", null);
   if (phone) {
     if (phone.buildAllow !== undefined && !isHostList(phone.buildAllow)) {
       problems.push('"phone.buildAllow" must be a list of host names, each exact or like "*.example.com"');
     }
-    for (const key of ["sdk", "avd", "package", "buildNetwork"]) if (phone[key] !== undefined && !isString(phone[key])) problems.push(`"phone.${key}" must be text`);
+    for (const key of ["sdk", "avd", "package"]) if (phone[key] !== undefined && !isString(phone[key])) problems.push(`"phone.${key}" must be text`);
+    if (phone.buildNetwork != null && !isString(phone.buildNetwork)) problems.push('"phone.buildNetwork" must be text');
+    // The bridge connects to these, and a port given as text would be read as a socket path.
     for (const key of ["port", "apiPort"]) if (phone[key] !== undefined && !isNumber(phone[key])) problems.push(`"phone.${key}" must be a number`);
   }
   const rawServices = section("services");
@@ -221,13 +226,13 @@ export function checkConfig(raw: unknown): Config {
       ...rawSandbox,
       image: inSandbox("image", isString, "an image name", "crewlead:local"),
       memory: inSandbox("memory", isString, 'text like "8g"', "8g"),
-      cpus: inSandbox("cpus", isNumber, "a number", 4),
+      cpus: Number(inSandbox("cpus", isCount, "a number", 4)),
       cloneDepth: isNumber(depth) ? depth : 1,
       install: inSandbox("install", isStringList, "a list of commands", []),
       webInstall: inSandbox("webInstall", isStringList, "a list of commands", []),
       mounts: inSandbox("mounts", isMountList, 'a list of { "host": "...", "sandbox": "..." }', []),
-      skills: inSandbox("skills", isStringList, "a list of folders", undefined, true),
-      linkedPaths: inSandbox("linkedPaths", isStringList, "a list of paths", undefined, true),
+      skills: inSandbox("skills", isStringList, "a list of folders", undefined),
+      linkedPaths: inSandbox("linkedPaths", isStringList, "a list of paths", undefined),
       ...LIMIT_DEFAULTS,
       ...limits,
       egress: { ...EGRESS_DEFAULTS, ...egress },
@@ -236,7 +241,8 @@ export function checkConfig(raw: unknown): Config {
       ...rawServices,
       mongo: field(rawServices, "mongo", "services.mongo", isBoolean, "true or false", false),
       redis: field(rawServices, "redis", "services.redis", isBoolean, "true or false", false),
-      env: field(rawServices, "env", "services.env", isEnvMap, "an object of texts", {}),
+      // The sandbox gets text either way.
+      env: Object.fromEntries(Object.entries(field(rawServices, "env", "services.env", isEnvMap, "an object of texts", {})).map(([k, v]) => [k, String(v)])),
     },
     phone,
     web: rawWeb && {

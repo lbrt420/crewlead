@@ -55,7 +55,7 @@ export interface PhoneConfig {
   apiPort?: number;
   package?: string;
   buildAllow?: string[];
-  buildNetwork?: string;
+  buildNetwork?: string | null;
   [key: string]: unknown;
 }
 

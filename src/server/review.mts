@@ -66,9 +66,10 @@ async function threads(n: number, cwd: string): Promise<Thread[]> {
   const all = dig(out, "data", "repository", "pullRequest", "reviewThreads");
   const nodes = dig(all, "nodes");
   // A thread list that cannot be read must not pass for "no open threads".
-  if (!isRecord(all) || !Array.isArray(nodes)) throw unreadable("no review threads");
+  const more = dig(all, "pageInfo", "hasNextPage");
+  if (!isRecord(all) || !Array.isArray(nodes) || typeof more !== "boolean") throw unreadable("no review threads");
   // Past 100 threads some open ones would go unseen: refuse instead.
-  if (dig(all, "pageInfo", "hasNextPage")) throw new ReviewError(409, "too_many_threads", `PR #${n} has over 100 review threads`);
+  if (more) throw new ReviewError(409, "too_many_threads", `PR #${n} has over 100 review threads`);
   return nodes
     .map((t: unknown) => {
       if (!isRecord(t) || !isString(t.id)) throw unreadable("a review thread without an id");
