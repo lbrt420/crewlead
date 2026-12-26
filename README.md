@@ -10,9 +10,9 @@ Built on [Sandcastle](https://github.com/mattpocock/sandcastle) by Matt Pocock, 
 
 ![A run in crewlead: the steps on the left, the agent's changes on the right](docs/screenshots/run.png)
 
-**An agent can not quietly change its own rules.** When a branch touches `CLAUDE.md`, CI, build files or lockfiles, crewlead does not push it. It stops, names the files and waits for you. More in [Security](#security).
+**An agent can not quietly change its own rules.** When a branch touches `CLAUDE.md`, CI, build files or lockfiles, crewlead does not push it. It stops, shows you the change and waits for you. More in [Security](#security).
 
-![A pull request held back because the branch changed CLAUDE.md and a lockfile](docs/screenshots/held-back.png)
+![A pull request held back: the agent weakened a rule in CLAUDE.md, and the change is shown before you can push](docs/screenshots/held-back.png)
 
 > Early work. Expect changes, and read [Security](#security) before you point it at a repo you care about.
 
