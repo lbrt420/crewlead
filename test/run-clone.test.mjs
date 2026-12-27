@@ -206,6 +206,12 @@ test("a clone whose git dir points at other folders is not fetched from", async 
     await refused(file);
     await rm(path.join(gitDir, file));
   }
+  // A commondir that leaves the git dir by a relative path is refused too.
+  for (const text of ["../\n", "./../other\n", ".git/../..\n"]) {
+    await writeFile(path.join(gitDir, "commondir"), text);
+    await refused(`commondir ${text.trim()}`);
+    await rm(path.join(gitDir, "commondir"));
+  }
   // Deep inside counts as well: refs or packs of another repo on this computer.
   for (const folder of ["objects", "refs", "refs/heads", "objects/pack", "objects/info"]) {
     await rename(path.join(gitDir, folder), path.join(gitDir, `${folder}.real`));
@@ -224,6 +230,14 @@ test("a clone whose git dir points at other folders is not fetched from", async 
   await rm(gitDir);
   await rename(path.join(clone.dir, "git.real"), gitDir);
   assert.equal(git(repoRoot, "log", "--format=%s", "-1", await fetchAgentBranch(opts)), "a2");
+});
+
+test("the commondir that Sandcastle writes into a clone does not stop the fetch", async () => {
+  const { opts } = await project();
+  const clone = await createRunClone(opts);
+  await writeFile(path.join(clone.dir, ".git", "commondir"), "./\n");
+  const made = await commit(sandboxTree(clone, opts), "new.txt", "n\n", "a1");
+  assert.equal(await fetchAgentBranch({ ...opts, force: true }), made);
 });
 
 test("dropping linked paths never reaches through a link on the way", async () => {

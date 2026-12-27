@@ -8,7 +8,7 @@
 // never runs git inside it after that point: it only fetches from it by URL,
 // which makes git read it through upload-pack with the flags in safe-git.mts.
 
-import { existsSync, lstatSync, readdirSync, type Dirent, type Stats } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, type Dirent, type Stats } from "node:fs";
 import { chmod, lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { branchFor, branchRe, issueIdRe } from "../config.mts";
@@ -171,6 +171,19 @@ function fetchOutError(err: unknown, branch: string): CloneError | null {
 // Each of these makes git read objects from another place.
 const GIT_REDIRECTS = ["commondir", "objects/info/alternates", "objects/info/http-alternates"];
 
+// Sandcastle writes `commondir` with "./" into the clone's git dir when it
+// sets up the worktree. That names the git dir itself and redirects nothing.
+// Any other content, or anything but a small plain file, stays refused.
+function pointsAtItself(gitDir: string, at: string, entry: Dirent): boolean {
+  if (path.relative(gitDir, at) !== "commondir" || !entry.isFile()) return false;
+  try {
+    if (lstatSync(at).size > 8) return false;
+    return [".", "./"].includes(readFileSync(at, "utf8").trim());
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Why a clone's git dir must not be fetched from, or null. The host made it
  * as plain folders and files; an agent can since have pointed any part of it
@@ -188,7 +201,7 @@ function gitDirProblem(gitDir: string, top: Stats, list: (folder: string) => Dir
     for (const entry of list(dir)) {
       const at = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) return `${at} is a link`;
-      if (GIT_REDIRECTS.includes(path.relative(gitDir, at))) return `${at} points git at objects outside the clone`;
+      if (GIT_REDIRECTS.includes(path.relative(gitDir, at)) && !pointsAtItself(gitDir, at, entry)) return `${at} points git at objects outside the clone`;
       if (entry.isDirectory()) folders.push(at);
     }
   }
