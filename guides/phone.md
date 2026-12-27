@@ -1,6 +1,9 @@
 # The agent phone
 
-An Android phone (1080 x 2400) runs on the host for this run. You drive it
+An Android phone (1080 x 2400) runs on the host for this run. It is shared
+with other runs, one at a time: you have it for this step, and it starts
+clean, with no app and no data from anyone before you. The phone has no
+internet: the app reaches your backend and nothing else. You drive it
 through the device bridge with curl. Every call needs the token:
 
 ```sh
@@ -26,8 +29,9 @@ B="$AGENT_BRIDGE_URL"; H="authorization: Bearer $AGENT_BRIDGE_TOKEN"
      - `build_timeout`: the build hit its time limit. Build once more (the
        packages are cached now). If it happens again, mark the app steps
        `human` with that reason.
-     - `phone_busy`: another run has the phone. Wait a few minutes and try
-       again, at most 3 times, then mark the app steps `human`.
+     - `phone_busy`: another run had the phone for the whole time this
+       run could wait in line. Do not try again: mark the app steps `human`
+       with that reason.
      - `build_unavailable`: the PC's build setup is missing or broken (the
        message says what). You can not fix it: mark the app steps `human`
        with the message.
@@ -48,7 +52,8 @@ B="$AGENT_BRIDGE_URL"; H="authorization: Bearer $AGENT_BRIDGE_TOKEN"
    - tap: `-XPOST $B/tap -d '{"x":540,"y":1200}'`
    - swipe (scroll): `-XPOST $B/swipe -d '{"x1":540,"y1":1800,"x2":540,"y2":600,"ms":300}'`
    - type into the focused field: `-XPOST $B/text -d '{"text":"owner@walk.test"}'`
-     (letters, digits and `@ . - + : , /` and spaces only)
+     (letters, digits and `@ . - + : , /` and spaces only, not starting
+     with a dash). Coordinates are JSON numbers, not text.
    - keys: `-XPOST $B/key -d '{"key":"back"}'` (back, home, enter, tab, delete, escape)
    - restart the app: `-XPOST $B/app/restart`
    Send JSON with `-H 'content-type: application/json'`. After an action,

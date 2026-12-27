@@ -229,5 +229,5 @@ test("config: limits have defaults and bad values are refused", () => {
   assert.throws(() => checkConfig({ ...base, sandbox: { diskGb: "20" } }), /sandbox\.diskGb/);
   assert.throws(() => checkConfig({ ...base, sandbox: { cleanupDays: -1 } }), /sandbox\.cleanupDays/);
   assert.throws(() => checkConfig({ ...base, phone: { buildAllow: ["*"] } }), /phone\.buildAllow/);
-  assert.doesNotThrow(() => checkConfig({ ...base, phone: { buildAllow: ["pub.dev", "*.example.com"] } }));
+  assert.doesNotThrow(() => checkConfig({ ...base, phone: { package: "com.example.app", buildAllow: ["pub.dev", "*.example.com"] } }));
 });

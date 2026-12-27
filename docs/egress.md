@@ -132,16 +132,12 @@ the agent, so treat them as untrusted text.
   `127.0.0.1`, or add a firewall rule for the Docker bridges. A run without
   phone and browser gets a network on which this computer has no address at
   all (needs Docker 28 or newer).
-- **The app on the agent phone is not behind the gateway.** The emulator is a
-  program on this computer, not a container, and the app the agent wrote runs
-  inside it with the emulator's normal network: the internet, your LAN and
-  VPN, and this computer's own loopback (`10.0.2.2` inside the emulator is
-  `127.0.0.1` here). So code from the branch, once it is built into the app,
-  can call any host and any service that listens on this computer, the
-  dashboard's port included (it still needs a paired browser's cookie to do
-  anything there). Read the app's changes before you trust a walkthrough, and
-  keep services that have no login of their own off this computer while runs
-  with a phone are going.
+- **The app on the agent phone is not behind the gateway. It has no network
+  at all**, except the one port of its run's backend. The emulator runs in a
+  network namespace of its own. With `phone.unsafeShareHostNetwork` set that
+  is not so: then the app has the emulator's normal network, which is the
+  internet, your LAN and VPN and this computer's own loopback. See
+  [phone.md](phone.md).
 - An allowed host is trusted whole. The proxy sees the host name of an HTTPS
   request, not the path.
 - The relay keeps the token safe. It does not limit how much of your Claude

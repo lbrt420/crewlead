@@ -86,9 +86,9 @@ Coding agents run commands. An agent that reads a poisoned issue, web page or pa
 
 - A container is not a virtual machine. A kernel or Docker bug can break it.
 - The agent can read everything in the clone. Do not keep secrets in your repo: anything the agent can read, it could try to send to a host you allowed.
-- Runs that use the browser or the phone keep an address of your computer on their network, for the test tools. Services on your computer that listen on all addresses can be reached from such a run. Bind them to 127.0.0.1 or add a firewall rule.
+- Runs that use the browser or the phone keep an address of your computer on their network, for the test tools. Services on your computer that listen on all addresses can be reached from the sandbox of such a run. Bind them to 127.0.0.1 or add a firewall rule.
 - The disk limit is a watcher that stops the run, not a hard quota.
-- The Android emulator part is experimental. Code an agent wrote runs inside the emulator, and the emulator can reach your computer's local services.
+- The agent phone is experimental and off by default. The app an agent wrote runs inside an Android emulator on your computer. That emulator gets a network of its own with no way to your computer's services, your LAN or the internet, and every run starts it from the same clean snapshot. It is still an emulator and not a second computer: a bug in it can break out. With `phone.unsafeShareHostNetwork` set, the app reaches everything your computer reaches. See [docs/phone.md](docs/phone.md).
 - The independent check is another model reading text that an agent wrote. It can be fooled and it can be wrong. It lowers the risk, it does not replace your own look at the diff.
 - Read the report and the diff before you merge.
 
@@ -233,7 +233,14 @@ Keys go in Settings, under "Checker models". A run with this step sends its diff
 
 ## The agent phone (experimental)
 
-With `phone` set in `config.json`, a walkthrough can try an Android app on an emulator on your computer. The app is built from the agent's branch in a throwaway container, never on your computer itself.
+Off by default. With `phone` set in `config.json`, a walkthrough can try an Android app on an emulator on your computer. iOS is not supported.
+
+- **One phone for the whole dashboard.** One run uses it at a time. A second run's walkthrough shows "Waiting for the phone (in use by ABC-12)" and waits its turn, up to `phone.waitMinutes`.
+- **Clean for every run.** Each turn starts a new emulator from a saved clean snapshot and never saves. Apps, logins, files and port forwards of one run are gone for the next.
+- **Cut off from your computer.** The emulator runs in a network namespace of its own. The app reaches the backend of its run and nothing else: no local ports, no dashboard, no LAN, no internet.
+- **Built in a container.** The app is built from the agent's branch in a throwaway container, never on your computer itself.
+
+Setup, in short:
 
 1. `npm run image:app-build` once. Pin your Flutter version with `-- --build-arg FLUTTER_VERSION=<version>`, or name your own image in `phone.buildImage`.
 2. In `config.json`:
@@ -241,15 +248,19 @@ With `phone` set in `config.json`, a walkthrough can try an Android app on an em
 ```json
 "phone": {
   "package": "com.example.app",
-  "avd": "agent_phone",
+  "avd": "crewlead_phone",
   "buildFiles": [{ "host": "~/keys/app/.env.dev", "path": ".env.dev" }]
 }
 ```
+
+3. `npm run phone:prepare -- --from <a virtual device you have>` once. It makes the phone and its clean snapshot. A phone without one is refused.
 
 - `buildFiles`: files the app needs to build that are not in git. The agent's code can read them, so give it test values only.
 - `buildCache`: `"issue"` (default) keeps downloaded packages in one Docker volume per issue, so a bad build can not spoil another issue. `"shared"` is faster and less separate. `"none"` downloads everything every time.
 - The build fetches packages through a gateway of its own, limited to the hosts in `phone.buildAllow`.
 - More keys: `appDir`, `buildCommands`, `apkPath`, `buildMinutes`, `buildMemory`, `buildCpus`, `maxApkMb`.
+
+Everything else is in [docs/phone.md](docs/phone.md): the threat model, the line for the phone, what is and is not isolated, and what to do when the namespace can not be made.
 
 ## Reporting a security problem
 
