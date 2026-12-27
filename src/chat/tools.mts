@@ -289,6 +289,11 @@ export async function callTool(deps: ToolDeps, chatId: string, name: unknown, ra
     if (run?.status === "stopped" && chat.leadStopped !== run.startedAt && !spokeSince) {
       throw new ToolError("The owner stopped these agents. Ask them before starting again.");
     }
+    // Held by the independent check: the findings are for the owner, so only
+    // their word starts another attempt.
+    if (run && (run.prError?.check || run.prError?.code === "check_held") && !spokeSince) {
+      throw new ToolError("This run waits for the owner. Ask them before starting again.");
+    }
     const next = await countOwnAttempt(deps.store, chatId, () => deps.runs.continue(runId, need("text"), args.lists.steps ?? []));
     const labels = (skipped: boolean) => (next.phases ?? []).filter((p) => p.agent && (p.status === "skipped") === skipped).map((p) => p.label).join(", ") || "none";
     return `A new attempt started. Steps: ${labels(false)}. Left out: ${labels(true)}. Tell the owner where it starts. You will be told when it ends.`;

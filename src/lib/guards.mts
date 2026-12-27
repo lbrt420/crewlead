@@ -154,6 +154,7 @@ export const isRunRecord = (v: unknown): v is RunRecord =>
   optNull(v.prUrl, isString) &&
   optNull(v.prError, isPrProblem) &&
   optNull(v.check, isCheckResult) &&
+  optNull(v.heldCheck, isCheckResult) &&
   optNull(v.artifactUrl, isString) &&
   optNull(v.videoUrl, isString) &&
   optNull(v.webVideoUrl, isString) &&

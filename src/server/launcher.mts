@@ -13,6 +13,7 @@ import { roundsOf } from "../../public/workflow-rules.js";
 import { initialPhases, openOf, scopeOf, stepsToSkip, wasBuilt } from "../pipeline.mts";
 import { FULL_FEATURE, WorkflowStore } from "../workflows.mts";
 import { readSettings } from "../settings.mts";
+import { carriedHold } from "../checker/hold.mts";
 import { retireRunClone, sweepClones } from "../lib/run-clone.mts";
 import { removeBuildCache } from "../lib/app-build.mts";
 import { reportLines, sweepAged, sweepDocker } from "../lib/cleanup.mts";
@@ -540,6 +541,8 @@ async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, s
     // An open PR is found again by branch when the new commits are pushed.
     prUrl: null,
     prError: null,
+    // A hold the owner did not act on follows the branch into this attempt.
+    heldCheck: carriedHold(prev),
     // Without a new report the last one is still the page to read.
     artifactUrl: skip.includes("report") ? (prev.artifactUrl ?? null) : null,
     error: null,

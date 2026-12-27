@@ -345,6 +345,9 @@ export interface RunRecord {
   prError?: PrProblem | null;
   // The independent check of this attempt, when its workflow has that step.
   check?: CheckResult | null;
+  // A result that held the push and was not acted on by the owner. A later
+  // attempt on the same commit keeps it: asking again must not clear a hold.
+  heldCheck?: CheckResult | null;
   // Dashboard path of the report page the reporter agent wrote.
   artifactUrl?: string | null;
   // The walkthrough video with voice over, next to the report.
@@ -380,6 +383,7 @@ export interface Run extends RunRecord {
   prUrl: string | null;
   prError: PrProblem | null;
   check: CheckResult | null;
+  heldCheck: CheckResult | null;
   artifactUrl: string | null;
   error: string | null;
   iteration: number;

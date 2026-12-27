@@ -35,7 +35,7 @@ export class RunState {
       base: string;
       workflow: Workflow;
       // A change request continues an earlier run on the same branch.
-      carry?: Pick<Run, "iteration" | "feedback" | "history" | "commits" | "rounds" | "files" | "ship" | "plan" | "skip" | "open" | "artifactUrl">;
+      carry?: Pick<Run, "iteration" | "feedback" | "history" | "commits" | "rounds" | "files" | "ship" | "plan" | "skip" | "open" | "artifactUrl"> & { heldCheck?: Run["heldCheck"] };
     },
   ) {
     this.repoRoot = repoRoot;
@@ -65,6 +65,7 @@ export class RunState {
       prError: null,
       // Never carried over: a result is about one attempt's commit.
       check: null,
+      heldCheck: init.carry?.heldCheck ?? null,
       artifactUrl: init.carry?.artifactUrl ?? null,
       error: null,
       iteration: init.carry?.iteration ?? 1,

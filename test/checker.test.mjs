@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseAnswer, FINDINGS_MAX } from "../src/checker/answer.mts";
 import { chat, ProviderError, scrubSecrets, testProvider } from "../src/checker/client.mts";
-import { CHECK_HELD_MESSAGE, checkHold, checkIsStale, holdReason } from "../src/checker/hold.mts";
+import { CHECK_HELD_MESSAGE, carriedHold, checkHold, checkIsStale, holdReason, standingHold } from "../src/checker/hold.mts";
 import { buildInput, readChanges } from "../src/checker/input.mts";
 import { CheckerError, CheckerKeys } from "../src/checker/keys.mts";
 import { cleanBaseUrl, keyProblem, PRESETS, PROVIDER_IDS } from "../src/checker/providers.mts";
@@ -776,4 +776,16 @@ test("no agent prompt and no code that builds one reads the check's result", asy
   // The phase of the step carries no summary: what agents read of earlier steps is the phases.
   const main = await readFile(path.join(toolDir, "src", "main.mts"), "utf8");
   assert.ok(main.includes('await finishPhase(step.key, held ? "failed" : "done");'));
+});
+
+test("a hold follows the branch: a new attempt on the same commit can not ask it away", () => {
+  const held = result({ status: "concerns", findings: [finding()], sha: SHA });
+  // The attempt that was held hands its result on, and so does one after it.
+  assert.equal(carriedHold({ check: held, heldCheck: null }), held);
+  assert.equal(carriedHold({ check: null, heldCheck: held }), held);
+  assert.equal(carriedHold({ check: result({ sha: SHA }), heldCheck: null }), null);
+  // Same commit: the old result stands. A new commit is read again.
+  assert.equal(standingHold({ heldCheck: held }, SHA), held);
+  assert.equal(standingHold({ heldCheck: held }, "a".repeat(40)), null);
+  assert.equal(standingHold({ heldCheck: null }, SHA), null);
 });

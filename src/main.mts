@@ -30,7 +30,7 @@ import { findModel } from "./models.mts";
 import { scopeOf, wasBuilt } from "./pipeline.mts";
 import { WorkflowStore } from "./workflows.mts";
 import { heldBack, isSensitivePath, PrError, pushAndOpenPr } from "./pr.mts";
-import { CHECK_HELD_MESSAGE, holdReason } from "./checker/hold.mts";
+import { CHECK_HELD_MESSAGE, holdReason, standingHold } from "./checker/hold.mts";
 import { readChanges } from "./checker/input.mts";
 import { CheckerKeys, KEYS_FILE } from "./checker/keys.mts";
 import { runCheck } from "./checker/run.mts";
@@ -199,6 +199,7 @@ if (continuing) {
     skip: queued.skip ?? [],
     open: queued.open,
     artifactUrl: queued.artifactUrl ?? null,
+    heldCheck: queued.heldCheck ?? null,
   };
 }
 const builtBefore = !!carry && wasBuilt(carry);
@@ -464,6 +465,13 @@ async function independentCheck(step: Step, headSha: string | null): Promise<str
   if (!state.run.commits.length || !headSha) {
     await finishPhase(step.key, "skipped", "No commits to check");
     return null;
+  }
+  const before = standingHold(state.run, headSha);
+  if (before) {
+    await state.set("check", before);
+    await finishPhase(step.key, "failed");
+    console.log("Independent check: this commit was already checked and held. The result stands.");
+    return holdReason(before);
   }
   const clock = limits.step(step.label);
   const result = await runCheck({

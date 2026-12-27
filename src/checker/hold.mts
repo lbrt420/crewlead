@@ -35,3 +35,14 @@ export function checkHold(run: Pick<RunRecord, "workflow" | "check">, sha: strin
 
 /** True when the result is about another commit than the one to push: no "push anyway" covers that. */
 export const checkIsStale = (run: Pick<RunRecord, "workflow" | "check">, sha: string): boolean => Boolean(checkStepOf(run) && run.check && run.check.sha !== sha);
+
+/** The hold a new attempt inherits: one the owner has not acted on follows the branch. */
+export const carriedHold = (prev: Pick<RunRecord, "check" | "heldCheck">): CheckResult | null =>
+  prev.check && holdReason(prev.check) ? prev.check : (prev.heldCheck ?? null);
+
+/**
+ * An earlier result that held exactly this commit, or null. It stands: asking
+ * again until a model says clean would let an attempt with no changes undo it.
+ */
+export const standingHold = (run: Pick<RunRecord, "heldCheck">, sha: string): CheckResult | null =>
+  run.heldCheck && run.heldCheck.sha === sha ? run.heldCheck : null;

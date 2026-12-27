@@ -187,6 +187,18 @@ test("a turn cut off by a restart runs again, a finished one does not", async ()
   assert.doesNotMatch(seen[0], /one/);
 });
 
+test("a run held by the independent check is not restarted by the lead alone", async () => {
+  const t = await setup();
+  await callTool(t.deps, t.id, "propose_plan", PLAN);
+  await t.service.answerPlan(t.id, "p1", "approve");
+  t.deps.runs.get = async (id) => ({ id, status: "done", startedAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T00:01:00Z", prError: { code: "check_held", message: "held", check: "found 1 thing" } });
+  await assert.rejects(callTool(t.deps, t.id, "request_changes", { text: "x", steps: ["Walkthrough"] }), /waits for the owner/);
+  assert.deepEqual(t.continued, []);
+  await t.service.send(t.id, "go on");
+  await callTool(t.deps, t.id, "request_changes", { text: "x", steps: ["Walkthrough"] });
+  assert.deepEqual(t.continued, ["x"]);
+});
+
 test("agents the owner stopped stay stopped until the owner speaks", async () => {
   const t = await setup();
   await callTool(t.deps, t.id, "propose_plan", PLAN);
