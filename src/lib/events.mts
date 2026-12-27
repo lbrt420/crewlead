@@ -13,7 +13,9 @@ export type RunEvent =
   | { type: "usage"; phase: string; round: number; input: number; output: number; cacheRead: number }
   | { type: "note"; text: string; delivered: boolean }
   | { type: "check"; phase: string; round: number; step: string; result: string; evidence: string }
-  | { type: "feedback"; text: string; iteration: number };
+  | { type: "feedback"; text: string; iteration: number }
+  // The run's place in the line for the agent phone (see lib/phone-queue.mts).
+  | { type: "phone"; phase: string; round: number; status: "waiting" | "ready" | "none"; text: string; holder?: string };
 
 const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1)}…` : s);
 

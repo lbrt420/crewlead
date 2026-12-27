@@ -502,6 +502,34 @@ async function independentCheck(step: Step, headSha: string | null): Promise<str
   return held;
 }
 
+// One phone for every run. This run waits in line here, before the step's own
+// clock starts: time spent waiting counts against the run's limit only, never
+// against the step's. A walk without the phone still runs, and its app checks
+// go to a human.
+async function waitForPhone(step: Step) {
+  if (!bridge) return;
+  await state.start(step.key);
+  const round = state.run.round;
+  const since = new Date().toISOString();
+  const turn = await bridge.takePhone({
+    shouldStop: () => stopping || Boolean(limits.tripped()),
+    onWait: (holder, ahead) => {
+      void state.set("phoneWait", { holder, ahead, since });
+      void events.add({ type: "phone", phase: step.key, round, status: "waiting", holder, text: `Waiting for the phone (in use by ${holder})` });
+      console.log(`Waiting for the phone (in use by ${holder}, ${ahead} ahead in line)`);
+    },
+  });
+  if (state.run.phoneWait) await state.set("phoneWait", null);
+  limits.check();
+  const waited = Math.round(turn.waitedMs / 1000);
+  if (turn.ok) {
+    void events.add({ type: "phone", phase: step.key, round, status: "ready", text: waited >= 5 ? `Got the phone after ${waited} s in line` : "Got the phone" });
+  } else {
+    void events.add({ type: "phone", phase: step.key, round, status: "none", text: `Walking without the phone: ${turn.message}` });
+    console.log(`No phone for this walk: ${turn.message}`);
+  }
+}
+
 const allShas: string[] = (carry?.commits ?? []).map((c) => c.sha);
 const addCommits = async (r: { commits: { sha: string }[] }) => {
   // The run record reads commits from the owner's repo, so they go there first.
@@ -598,6 +626,7 @@ try {
       buildEnv: buildEgress ? buildEgressEnv(buildEgress.proxy) : undefined,
       reportDir: () => (sandbox ? path.join(sandbox.worktreePath, REPORT_DIR) : null),
       liveFile: path.join(dataDir, "live", `${issueId}.png`),
+      phoneDir: path.join(dataDir, "phone"),
       videoDir: path.join(dataDir, "video", issueId),
       log: (line) => console.log(line),
     });
@@ -677,8 +706,17 @@ try {
         run: async (step: Step, args: Record<string, string>) => {
           // Only the last walk is kept on video: it shows the version that ships.
           if (step.kind === "walkthrough") bridge?.resetRecording();
-          const result = await agentRun(step, args);
-          if (step.kind === "walkthrough") await film();
+          const withPhone = step.kind === "walkthrough" && usesPhone;
+          if (withPhone) await waitForPhone(step);
+          let result: Awaited<ReturnType<typeof agentRun>>;
+          try {
+            result = await agentRun(step, args);
+            if (step.kind === "walkthrough") await film();
+          } finally {
+            // The phone goes back after every walk, so other runs get it while
+            // this one fixes what the walk found.
+            if (withPhone) await bridge?.givePhone().catch((err) => console.error(`Giving the phone back failed: ${err instanceof Error ? err.message : String(err)}`));
+          }
           // Also for steps that must not commit: whatever they did commit
           // counts, so the branch and the dashboard agree.
           const before = allShas.length;

@@ -5,56 +5,31 @@
 // The app is built from the agent's branch, but never on the host: Gradle and
 // pub packages run code at build time. A throwaway container builds it (see
 // app-build.mts) and the host only installs the APK that comes out.
+//
+// The phone is one emulator for the whole dashboard. A run waits in line for
+// it (phone-queue.mts), gets it fresh from the clean baseline, and its end is
+// the end of that emulator process (phone.mts).
 
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { connect, createServer as createTcpServer, type Server as TcpServer } from "node:net";
+import { connect, createServer as createTcpServer, type Socket, type Server as TcpServer } from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
 import { config, dataDir, hostPath } from "../config.mts";
 import { buildApk, removeBuildContainersSync, resolveBuildSettings } from "./app-build.mts";
+import { bearerOk, inSubnet, phoneInput, SCREEN, shotName } from "./bridge-commands.mts";
 import { hostEnv } from "./host-env.mts";
+import { PhoneError, PhoneSession, resolvePhoneSettings, type PhoneSettings } from "./phone.mts";
+import { PhoneQueue } from "./phone-queue.mts";
 import { writeIntoAgentDir } from "./safe-write.mts";
 import { createWebDriver, type WebDriver } from "./web-bridge.mts";
 
 const exec = promisify(execFile);
 
-const phone = { sdk: "~/Android/Sdk", avd: "agent_phone", port: 5560, apiPort: 4000, package: "", ...config.phone };
-const SDK = hostPath(phone.sdk);
-const ADB = path.join(SDK, "platform-tools", "adb");
-const EMULATOR = path.join(SDK, "emulator", "emulator");
-const AVD = phone.avd;
-const SERIAL = `emulator-${phone.port}`;
-const PACKAGE = phone.package;
-// The app inside the phone calls this; adb reverse carries it to the bridge's
-// proxy, which forwards to the backend the walker started in the sandbox.
-const APP_API_PORT = phone.apiPort;
-
-// These programs go on to run or show agent written code, and this process
-// holds secrets in its environment: each gets a small one of its own.
-const ANDROID_ENV = { ANDROID_HOME: SDK, ANDROID_SDK_ROOT: SDK };
-const ADB_ENV = hostEnv("adb", ANDROID_ENV);
 const DOCKER_ENV = hostEnv("docker");
-
-const KEYS: Record<string, string> = {
-  back: "KEYCODE_BACK",
-  home: "KEYCODE_HOME",
-  enter: "KEYCODE_ENTER",
-  tab: "KEYCODE_TAB",
-  delete: "KEYCODE_DEL",
-  escape: "KEYCODE_ESCAPE",
-};
-
-const adb = (args: string[], opts: { timeout?: number; encoding?: "buffer" } = {}) =>
-  exec(ADB, ["-s", SERIAL, ...args], {
-    timeout: opts.timeout ?? 30_000,
-    maxBuffer: 32 * 1024 * 1024,
-    encoding: opts.encoding ?? "utf8",
-    env: ADB_ENV,
-  } as never) as unknown as Promise<{ stdout: string & Buffer }>;
 
 const docker = async (args: string[]) => (await exec("docker", args, { env: DOCKER_ENV, timeout: 30_000 })).stdout;
 
@@ -69,11 +44,21 @@ export interface DeviceBridge {
   resetRecording: () => void;
   // The walker may forget to stop; the run stops it before making the video.
   stopRecording: () => Promise<void>;
+  /**
+   * Waits in line for the phone, then starts it from the clean baseline.
+   * Before each walkthrough. When the answer is not ok the walk goes on
+   * without a phone, and the agent's build call gets the reason.
+   */
+  takePhone: (o: { onWait?: (holder: string, ahead: number) => void; shouldStop?: () => boolean }) => Promise<PhoneTurn>;
+  /** Ends this run's time with the phone: the emulator stops and the next run in line gets a fresh one. */
+  givePhone: () => Promise<void>;
   close: () => Promise<void>;
   // The same for a signal handler, where nothing async survives: the phone,
   // its port forward and a running build must not outlive a stopped run.
   closeSync: () => void;
 }
+
+export type PhoneTurn = { ok: true; waitedMs: number } | { ok: false; reason: "busy" | "stopped" | "unavailable"; message: string; waitedMs: number };
 
 export interface BridgeOptions {
   issueId: string;
@@ -97,6 +82,8 @@ export interface BridgeOptions {
   reportDir: () => string | null;
   // Latest frame for the dashboard's Live tab.
   liveFile: string;
+  // <dataDir>/phone: the line for the phone, its sockets and logs.
+  phoneDir: string;
   videoDir: string;
   // Which hands this run gets: the agent phone, a browser, or both.
   phone: boolean;
@@ -107,10 +94,12 @@ export interface BridgeOptions {
 export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge> {
   const token = randomBytes(18).toString("hex");
   // A config mistake should stop the run at its start, not at the first build.
-  const buildSettings = o.phone ? resolveBuildSettings(config.phone, { apiPort: APP_API_PORT, expand: hostPath }) : null;
-  if (o.phone && !/^[A-Za-z][\w.]{0,200}$/.test(PACKAGE)) throw new Error('config "phone.package" must be the app\'s Android package name');
-  const gateway = (await docker(["network", "inspect", o.network, "-f", "{{(index .IPAM.Config 0).Gateway}}"])).trim();
-  if (!/^\d+\.\d+\.\d+\.\d+$/.test(gateway)) throw new Error(`No gateway for ${o.network}`);
+  const phone: PhoneSettings | null = o.phone ? resolvePhoneSettings(config.phone, hostPath) : null;
+  const buildSettings = phone ? resolveBuildSettings(config.phone, { apiPort: phone.apiPort, expand: hostPath }) : null;
+  const PACKAGE = phone?.package ?? "";
+  const APP_API_PORT = phone?.apiPort ?? 0;
+  const [gateway, subnet] = (await docker(["network", "inspect", o.network, "-f", "{{(index .IPAM.Config 0).Gateway}} {{(index .IPAM.Config 0).Subnet}}"])).trim().split(" ");
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(gateway ?? "") || !/^\d+\.\d+\.\d+\.\d+\/\d+$/.test(subnet ?? "")) throw new Error(`No gateway for ${o.network}`);
 
   const narration: { at: number; text: string }[] = [];
   const webNarration: { at: number; text: string }[] = [];
@@ -132,26 +121,17 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     return next;
   };
 
-  async function ensurePhone() {
-    const state = await adb(["get-state"], { timeout: 5_000 }).then((r) => String(r.stdout).trim(), () => "");
-    if (state === "device") return;
-    o.log("bridge: booting agent_phone");
-    const child = spawn(
-      EMULATOR,
-      ["-avd", AVD, "-port", String(phone.port), "-no-window", "-no-audio", "-no-boot-anim", "-gpu", "host", "-no-snapshot-save"],
-      { detached: true, stdio: "ignore", env: hostEnv("emulator", ANDROID_ENV) },
-    );
-    child.unref();
-    for (let i = 0; i < 60; i++) {
-      const done = await adb(["shell", "getprop", "sys.boot_completed"], { timeout: 5_000 }).then(
-        (r) => String(r.stdout).trim(),
-        () => "",
-      );
-      if (done === "1") return;
-      await new Promise((r) => setTimeout(r, 3_000));
-    }
-    throw new Error("agent_phone did not boot in 3 minutes");
-  }
+  const queue = new PhoneQueue(path.join(o.phoneDir, "queue"));
+  let session: PhoneSession | null = null;
+  // Why this run has no phone right now, for the agent's build call.
+  let noPhone: { error: "phone_busy" | "build_unavailable"; message: string } = {
+    error: "build_unavailable",
+    message: "The phone is not ready yet. Wait a moment and build again.",
+  };
+  const adb: PhoneSession["adb"] = (args, opts) => {
+    if (!session?.running || giving) return Promise.reject(new PhoneError("The phone is not running"));
+    return session.adb(args, opts);
+  };
 
   async function sandboxIp() {
     const raw = await docker(["network", "inspect", o.network, "-f", "{{json .Containers}}"]);
@@ -161,9 +141,14 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     return box.IPv4Address.split("/")[0];
   }
 
-  // Phone localhost:4000 -> adb reverse -> 127.0.0.1:<port> -> sandbox:4000.
-  async function connectBackend() {
+  // Phone localhost:<api port> -> adb reverse -> this proxy -> sandbox:<api port>.
+  // In the namespace the proxy is a unix socket: the phone's side has no
+  // network that could reach a port of this computer.
+  async function connectBackend(mine: PhoneSession) {
     const target = await sandboxIp();
+    // The turn may have ended while Docker answered.
+    if (session !== mine || giving) throw new PhoneError("The phone is not running");
+    const sock = mine.backendSocket;
     if (!proxy) {
       proxy = createTcpServer((client) => {
         const upstream = connect(APP_API_PORT, target);
@@ -171,67 +156,117 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
         const end = () => {
           client.destroy();
           upstream.destroy();
+          proxySockets.delete(client);
+          proxySockets.delete(upstream);
         };
-        client.on("error", end);
-        upstream.on("error", end);
+        proxySockets.add(client).add(upstream);
+        client.on("error", end).on("close", end);
+        upstream.on("error", end).on("close", end);
       });
-      await new Promise<void>((r) => proxy!.listen(0, "127.0.0.1", r));
+      if (sock) rmSync(sock, { force: true });
+      await new Promise<void>((resolve, reject) => {
+        proxy!.once("error", reject);
+        if (sock) proxy!.listen(sock, resolve);
+        else proxy!.listen(0, "127.0.0.1", resolve);
+      });
     }
-    const port = (proxy.address() as { port: number }).port;
-    await adb(["reverse", `tcp:${APP_API_PORT}`, `tcp:${port}`]);
+    const to = sock ? `localfilesystem:${sock}` : `tcp:${(proxy.address() as { port: number }).port}`;
+    await adb(["reverse", `tcp:${APP_API_PORT}`, to]);
   }
 
-  // One phone, several runs: the first run to build holds it until it ends.
-  const lockFile = path.join(path.dirname(o.liveFile), "agent-phone.lock");
-  let holdsPhone = false;
   let liveTimer: NodeJS.Timeout | null = null;
   let framing = false;
-  async function takePhone() {
-    if (holdsPhone) return null;
-    const held = await readFile(lockFile, "utf8").then((t) => JSON.parse(t) as { issueId: string; pid: number }, () => null);
-    if (held && held.pid !== process.pid) {
-      let alive = false;
-      try {
-        process.kill(held.pid, 0);
-        alive = true;
-      } catch {
-        // Dead holder: the lock is stale.
-      }
-      if (alive) {
-        return { ok: false, error: "phone_busy", message: `${held.issueId} is using the agent phone. Wait a few minutes and build again.` };
-      }
+  let taking: Promise<PhoneTurn> | null = null;
+  // From the first line of givePhone to its last: nothing new may start on the phone.
+  let giving = false;
+  // The session from before its start to after its stop, so that the hard
+  // stop finds an emulator that is still booting or already on its way out.
+  let live: PhoneSession | null = null;
+  const proxySockets = new Set<Socket>();
+
+  // An app that keeps a connection open must not keep the phone.
+  async function closeProxy() {
+    const old = proxy;
+    proxy = null;
+    for (const s of proxySockets) s.destroy();
+    proxySockets.clear();
+    if (old) await new Promise((r) => old.close(r));
+  }
+
+  async function takePhone(t: Parameters<DeviceBridge["takePhone"]>[0]): Promise<PhoneTurn> {
+    if (!phone) return { ok: false, reason: "unavailable", message: "This run has no phone.", waitedMs: 0 };
+    if (session?.running && !giving) return { ok: true, waitedMs: 0 };
+    const turn = await queue.acquire({ runId: o.issueId, waitMs: phone.waitMs, onWait: t.onWait, shouldStop: () => closing || Boolean(t.shouldStop?.()) });
+    if (!turn.ok) {
+      const minutes = Math.round(phone.waitMs / 60_000);
+      const message = turn.reason === "stopped"
+        ? "The run ended while it waited for the phone."
+        : `The phone was in use by ${turn.holder ?? "another run"} for the whole wait of ${minutes} minutes ("phone.waitMinutes"). Mark the app steps for a human.`;
+      noPhone = { error: "phone_busy", message };
+      return { ok: false, reason: turn.reason === "stopped" ? "stopped" : "busy", message, waitedMs: turn.waitedMs };
     }
-    await mkdir(path.dirname(lockFile), { recursive: true });
-    // A stale lock was checked above; "wx" makes two runs racing for a free
-    // phone end with exactly one holder.
-    if (held) await rm(lockFile, { force: true });
+    const next = new PhoneSession({ settings: phone, dir: o.phoneDir, runId: o.issueId, log: o.log });
+    live = next;
     try {
-      await writeFile(lockFile, JSON.stringify({ issueId: o.issueId, pid: process.pid }), { flag: "wx" });
-    } catch {
-      return { ok: false, error: "phone_busy", message: "Another run just took the agent phone. Wait a few minutes and build again." };
+      await next.start(() => closing || Boolean(t.shouldStop?.()));
+    } catch (err) {
+      await next.stop().catch(() => {});
+      live = null;
+      await queue.release();
+      const message = err instanceof Error ? err.message : String(err);
+      o.log(`bridge: the phone could not be started: ${message}`);
+      // The reason names folders of this computer, so the agent only learns that the owner has it.
+      noPhone = { error: "build_unavailable", message: "This PC's phone could not be started. The owner finds the reason in the run log. Mark the app steps for a human." };
+      return { ok: false, reason: closing ? "stopped" : "unavailable", message, waitedMs: turn.waitedMs };
     }
-    holdsPhone = true;
+    session = next;
     // The dashboard's Live tab shows this frame, so it follows the phone even
     // between the walker's own looks.
     liveTimer = setInterval(() => {
-      if (!framing) {
+      if (!framing && session?.running) {
         framing = true;
         void screen().catch(() => {}).finally(() => (framing = false));
       }
     }, 2_000);
-    return null;
+    return { ok: true, waitedMs: turn.waitedMs };
   }
 
-  async function userPackages() {
-    const out = String((await adb(["shell", "pm", "list", "packages", "-3"])).stdout);
-    return new Set(out.split("\n").map((l) => l.trim().replace(/^package:/, "")).filter((l) => /^[\w.]+$/.test(l)));
+  let givingBack: Promise<void> | null = null;
+  const givePhone = () => (givingBack ??= giveBack().finally(() => (givingBack = null)));
+
+  async function giveBack() {
+    // First of all: from here on every phone route and every build step is refused.
+    giving = true;
+    if (liveTimer) clearInterval(liveTimer);
+    liveTimer = null;
+    const mine = session;
+    try {
+      // A build still running is stopped, and its container removed. One
+      // that has not reached its container yet sees `giving` and ends.
+      building?.abort();
+      await busy;
+      await stopRecording().catch(() => {});
+      noPhone = { error: "build_unavailable", message: "This run's turn with the phone is over." };
+      await closeProxy();
+      // The emulator ends here, and with it the app, its data, the forwards and
+      // the clipboard. Only then may the next run in line start its own.
+      await mine?.stop().catch((err) => o.log(`bridge: stopping the phone failed: ${err instanceof Error ? err.message : String(err)}`));
+    } finally {
+      if (session === mine) session = null;
+      if (live === mine) live = null;
+      await queue.release().finally(() => (giving = false));
+    }
   }
+
+  const userPackages = async () => (session ? session.userPackages() : new Set<string>());
 
   async function build() {
     // A build that waited in line behind another must not start during close.
     if (closing) return { ok: false, error: "build_stopped", message: "The build was stopped because the run ended." };
-    const busyPhone = await takePhone();
-    if (busyPhone) return busyPhone;
+    const mine = session;
+    if (!mine?.running || giving || !(await queue.holds())) return { ok: false, ...noPhone };
+    // After every wait: the turn may be over, or already be the next one.
+    const over = () => giving || session !== mine || !mine.running;
     if (!buildSettings) {
       return { ok: false, error: "build_unavailable", message: "The branch is not ready to build yet. Wait a moment and build again." };
     }
@@ -249,6 +284,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     // Under the data folder, which no sandbox mounts: the agent can not reach
     // the APK between the checks and the install.
     const outDir = path.join(dataDir, "build", o.issueId);
+    if (over()) return { ok: false, ...noPhone };
     building = new AbortController();
     // Close may have come while this waited for the phone.
     if (closing) building.abort();
@@ -267,12 +303,14 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       });
       if (!built.ok) return built;
       if (building.signal.aborted) return { ok: false, error: "build_stopped", message: "The build was stopped because the run ended." };
-      await ensurePhone();
+      // The run's turn may have ended while the container built.
+      if (over()) return { ok: false, ...noPhone };
       // Every build container signs with a new debug key, and Android refuses
-      // an update signed by another key. So the old app goes first, which
-      // also means no run starts with app data an earlier branch left behind.
+      // an update signed by another key. So the app of an earlier build of
+      // this same walk goes first.
       await adb(["uninstall", PACKAGE], { timeout: 60_000 }).catch(() => {});
       const before = await userPackages();
+      if (over()) return { ok: false, ...noPhone };
       await adb(["install", built.apk], { timeout: 180_000 });
       // The branch decides the APK's package name. Anything but the
       // configured app must not stay on the phone for later runs.
@@ -282,7 +320,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       if (strays.length || !after.has(PACKAGE)) {
         return { ok: false, error: "build_failed", message: `The build made an app that is not ${PACKAGE}, so it was not kept on the phone. Do not change the app's package name.` };
       }
-      await connectBackend();
+      await connectBackend(mine);
       await adb(["shell", "am", "force-stop", PACKAGE]);
       await adb(["shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1"]);
       const short = built.sha.slice(0, 9);
@@ -297,7 +335,8 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
   async function screen(): Promise<Buffer> {
     const { stdout } = await adb(["exec-out", "screencap", "-p"], { encoding: "buffer" });
     const png = stdout as unknown as Buffer;
-    if (lastDevice === "phone") await writeLive(png);
+    // The live frame is for the dashboard: it must never fail the walker's look.
+    if (lastDevice === "phone") await writeLive(png).catch(() => {});
     return png;
   }
 
@@ -315,30 +354,27 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       const [x1, y1, x2, y2] = b.slice(1).map(Number);
       nodes.push({ text: text.slice(0, 120), x: Math.round((x1 + x2) / 2), y: Math.round((y1 + y2) / 2), clickable: attr("clickable") === "true" });
     }
-    return { size: { width: 1080, height: 2400 }, nodes };
+    return { size: SCREEN, nodes };
   }
 
   // Each recording session numbers its pulls, so a pull that finishes after
   // the session ended (or after the next walk started) is dropped.
-  let session = 0;
+  let filming = 0;
   const pulls = new Set<Promise<void>>();
 
   function startSegment() {
     const remote = `/sdcard/walk-${segment}.mp4`;
     const file = path.join(o.videoDir, `segment-${String(segment).padStart(3, "0")}.mp4`);
-    const mine = session;
+    const mine = filming;
     // screenrecord stops by itself after 180 s. The next segment starts at
     // once and the finished one is pulled in the background, so the video
     // has no gap and the narration times stay right.
-    const child = spawn(ADB, ["-s", SERIAL, "shell", "screenrecord", "--bit-rate", "6000000", "--time-limit", "180", remote], {
-      stdio: "ignore",
-      env: ADB_ENV,
-    });
+    const child = session!.spawnAdb(["shell", "screenrecord", "--bit-rate", "6000000", "--time-limit", "180", remote]);
     recorder = { child, file, startedAt: Date.now() };
     const index = segment;
     segment += 1;
     child.on("exit", () => {
-      if (recorder?.child === child && recordStart !== null) startSegment();
+      if (recorder?.child === child && recordStart !== null && session?.running) startSegment();
       const pull = pullSegment(remote, file, mine, index);
       pulls.add(pull);
       void pull.finally(() => pulls.delete(pull));
@@ -355,7 +391,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       () => (o.log(`bridge: could not pull ${remote}`), false),
     );
     await adb(["shell", "rm", "-f", remote]).catch(() => {});
-    if (!ok || mine !== session) return;
+    if (!ok || mine !== filming) return;
     ordered.push({ index, file });
     ordered.sort((a, b) => a.index - b.index);
     recordings.splice(0, recordings.length, ...ordered.map((x) => x.file));
@@ -380,7 +416,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
 
   // A new walk starts a new session: earlier footage does not belong to it.
   function resetRecording() {
-    session += 1;
+    filming += 1;
     ordered.length = 0;
     recordings.length = 0;
     narration.length = 0;
@@ -395,10 +431,16 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     return `shot-${name}.png`;
   }
 
+  let liveSeq = 0;
   async function writeLive(png: Buffer) {
     await mkdir(path.dirname(o.liveFile), { recursive: true });
-    await writeFile(`${o.liveFile}.tmp`, png);
-    await rename(`${o.liveFile}.tmp`, o.liveFile);
+    // The timer's frame and the walker's own look can come at the same time.
+    const temp = `${o.liveFile}.${(liveSeq += 1)}.tmp`;
+    await writeFile(temp, png);
+    await rename(temp, o.liveFile).catch(async (err) => {
+      await rm(temp, { force: true });
+      throw err;
+    });
   }
 
   const web: WebDriver | null = o.web
@@ -428,18 +470,14 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     return parsed as Record<string, unknown>;
   }
 
-  const num = (v: unknown, max: number) => {
-    const n = Number(v);
-    if (!Number.isFinite(n) || n < 0 || n > max) throw new Error(`Bad coordinate ${String(v)}`);
-    return Math.round(n);
-  };
-
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const send = (status: number, data: unknown) => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(data));
     };
-    if (req.headers.authorization !== `Bearer ${token}`) return send(401, { error: "unauthorized" });
+    // Two locks: the caller sits on this run's own network, and it knows this run's secret.
+    if (!inSubnet(req.socket.remoteAddress, subnet)) return send(403, { error: "forbidden" });
+    if (!bearerOk(req.headers.authorization, token)) return send(401, { error: "unauthorized" });
     const url = new URL(req.url ?? "/", "http://bridge");
     const route = `${req.method} ${url.pathname}`;
     if (url.pathname.startsWith("/web/")) {
@@ -469,11 +507,17 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     }
     if (!o.phone) return send(404, { error: "no_phone", message: "This run has no phone: its scope has no app part." });
     lastDevice = "phone";
-    // Only the run that built on the phone may drive, film or read it.
-    if (route !== "POST /app/build" && !holdsPhone) {
-      return send(409, { error: "phone_not_ready", message: "Build the app first with POST /app/build. If it said phone_busy, mark app steps for a human." });
+    // Only the run whose turn it is may drive, film or read the phone.
+    if (route !== "POST /app/build" && (!session?.running || giving)) {
+      return send(409, { error: "phone_not_ready", message: noPhone.error === "phone_busy" ? noPhone.message : "This run does not have the phone right now. Mark app steps for a human." });
     }
     try {
+      const input = phoneInput(route, route === "POST /tap" || route === "POST /swipe" || route === "POST /text" || route === "POST /key" ? await body(req) : {});
+      if (input) {
+        if (!input.ok) return send(400, input);
+        await serial(() => adb(["shell", ...input.shell]));
+        return send(200, input.answer);
+      }
       switch (route) {
         case "POST /app/build":
           return send(200, await serial(build));
@@ -493,44 +537,15 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
         }
         case "GET /ui":
           return send(200, await serial(ui));
-        case "POST /tap": {
-          const b = await body(req);
-          await serial(() => adb(["shell", "input", "tap", String(num(b.x, 1080)), String(num(b.y, 2400))]));
-          return send(200, { ok: true });
-        }
-        case "POST /swipe": {
-          const b = await body(req);
-          const ms = String(num(b.ms ?? 300, 5000));
-          await serial(() =>
-            adb(["shell", "input", "swipe", String(num(b.x1, 1080)), String(num(b.y1, 2400)), String(num(b.x2, 1080)), String(num(b.y2, 2400)), ms]),
-          );
-          return send(200, { ok: true });
-        }
-        case "POST /text": {
-          const b = await body(req);
-          const text = String(b.text ?? "");
-          if (!text || text.length > 500) return send(400, { error: "bad_text" });
-          // input text needs spaces as %s and shell specials escaped.
-          const safe = text.replace(/[^\w@.\-+:,/ ]/g, "").replace(/ /g, "%s");
-          await serial(() => adb(["shell", "input", "text", safe]));
-          return send(200, { ok: true, typed: safe.replace(/%s/g, " ") });
-        }
-        case "POST /key": {
-          const b = await body(req);
-          const key = KEYS[String(b.key)];
-          if (!key) return send(400, { error: "bad_key", keys: Object.keys(KEYS) });
-          await serial(() => adb(["shell", "input", "keyevent", key]));
-          return send(200, { ok: true });
-        }
         case "POST /shot": {
           const b = await body(req);
-          const name = String(b.name ?? "").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 40);
+          const name = shotName(b.name);
           if (!name) return send(400, { error: "bad_name" });
           const file = await saveShot(name, await serial(screen));
           return send(200, { ok: true, file });
         }
         case "POST /record/start":
-          if (!recorder) {
+          if (!recorder && session?.running) {
             recordStart = Date.now();
             startSegment();
           }
@@ -571,22 +586,18 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     stopRecording: async () => {
       await Promise.all([stopRecording(), web?.stopRecording()]);
     },
+    takePhone: (t) => {
+      // One at a time: a second call waits for the first and gets its answer.
+      taking ??= takePhone(t).finally(() => (taking = null));
+      return taking;
+    },
+    givePhone,
     close: async () => {
-      if (liveTimer) clearInterval(liveTimer);
-      // A build still running is stopped, and its container removed, before
-      // the phone is given back.
       closing = true;
-      building?.abort();
-      await busy;
+      await taking?.catch(() => {});
+      await givePhone();
       await web?.close().catch(() => {});
-      await stopRecording().catch(() => {});
-      if (holdsPhone) {
-        await adb(["reverse", "--remove-all"]).catch(() => {});
-        await adb(["shell", "am", "force-stop", PACKAGE]).catch(() => {});
-        await rm(lockFile, { force: true });
-      }
       await new Promise((r) => server.close(r));
-      if (proxy) await new Promise((r) => proxy!.close(r));
     },
     closeSync: () => {
       if (liveTimer) clearInterval(liveTimer);
@@ -604,12 +615,9 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       if (o.phone) quiet("removing the build container", () => removeBuildContainersSync(o.issueId));
       recorder?.child.kill("SIGKILL");
       // Chrome goes with this process: puppeteer kills it when the process exits.
-      if (!holdsPhone) return;
-      const adbSync = (args: string[]) => void execFileSync(ADB, ["-s", SERIAL, ...args], { env: ADB_ENV, timeout: 5_000, stdio: "ignore" });
-      quiet("removing the phone's port forward", () => adbSync(["reverse", "--remove-all"]));
-      quiet("stopping the app", () => adbSync(["shell", "am", "force-stop", PACKAGE]));
-      if (recorder) quiet("stopping the recording", () => adbSync(["shell", "pkill", "-INT", "screenrecord"]));
-      quiet("giving the phone back", () => rmSync(lockFile, { force: true }));
+      // The emulator goes whole, so there is no forward or app left to undo.
+      quiet("stopping the phone", () => (live ?? session)?.stopSync());
+      quiet("giving the phone back", () => queue.releaseSync());
     },
   };
 }

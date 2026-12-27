@@ -17,6 +17,7 @@ import { carriedHold } from "../checker/hold.mts";
 import { retireRunClone, sweepClones } from "../lib/run-clone.mts";
 import { removeBuildCache } from "../lib/app-build.mts";
 import { reportLines, sweepAged, sweepDocker } from "../lib/cleanup.mts";
+import { sweepPhone } from "../lib/phone.mts";
 import { asList, dig, errorCode, errorText, isRecord, isString, parseRunRecord } from "../lib/guards.mts";
 import type { CloneFate } from "../lib/run-clone.mts";
 import type { Attempt, IssueSummary, RunRecord, Scope, Ship, StoredPhase, Workflow } from "../types.mts";
@@ -291,6 +292,9 @@ export async function sweepLeftovers({ repoRoot, runsDir }: { repoRoot: string; 
     const docker = await sweepDocker({ live: ids, issueIdRe });
     const aged = await sweepAged({ days: config.sandbox.cleanupDays, live: ids, dataDir, issueIdRe });
     lines.push(...reportLines(docker, aged));
+    // The one agent phone: an emulator whose run died without stopping it.
+    const orphan = config.phone ? sweepPhone(path.join(dataDir, "phone")) : null;
+    if (orphan) lines.push(`ended the agent phone that ${orphan} left running`);
   } catch (err) {
     lines.push(`could not finish: ${errorText(err)}`);
   }

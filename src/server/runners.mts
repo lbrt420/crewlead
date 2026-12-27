@@ -8,7 +8,9 @@
 import { readdir, readFile, readlink, stat } from "node:fs/promises";
 import path from "node:path";
 import { errorCode, errorText } from "../lib/guards.mts";
-import type { Runner, RunnerGuard, RunnerList, StopOutcome } from "../types.mts";
+import { readSetupProblems, type PhoneSettings } from "../lib/phone.mts";
+import { readQueueSync } from "../lib/phone-queue.mts";
+import type { PhoneStatus, Runner, RunnerGuard, RunnerList, StopOutcome } from "../types.mts";
 
 /** A process of this user, as /proc describes it. */
 export interface Proc {
@@ -42,6 +44,8 @@ interface Identified extends Grouped {
 export interface RunnerOptions {
   agentAvd?: string | null;
   self?: number;
+  /** The agent phone, when the config has one: its settings and <dataDir>/phone. */
+  phone?: { settings: PhoneSettings; dir: string } | null;
 }
 
 // Linux reports process start times in these ticks on every common platform.
@@ -300,13 +304,37 @@ async function scan(options?: RunnerOptions): Promise<Runner[]> {
   return full.filter((r) => r !== null).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 }
 
+// Checking the setup starts a program, so the answer is kept for a moment.
+const SETUP_FOR_MS = 30_000;
+let setup: { at: number; problems: Promise<string[]> } | null = null;
+
+/**
+ * The one agent phone: which run has it, which runs wait for it, and whether
+ * it is set up. Only looks: the line itself belongs to the runs.
+ */
+export async function phoneStatus(phone: NonNullable<RunnerOptions["phone"]>, now = Date.now()): Promise<PhoneStatus> {
+  if (!setup || now - setup.at > SETUP_FOR_MS) setup = { at: now, problems: readSetupProblems(phone.settings).catch((err) => [errorText(err)]) };
+  const problems = await setup.problems;
+  const line = readQueueSync(path.join(phone.dir, "queue"));
+  const entry = (t: { runId: string; at: string }) => ({ runId: t.runId, since: t.at });
+  return {
+    avd: phone.settings.avd,
+    isolated: phone.settings.isolation === "netns",
+    ready: problems.length === 0,
+    problems,
+    holder: line.holder ? entry(line.holder) : null,
+    waiting: line.waiting.map(entry),
+  };
+}
+
 let pending: Promise<Runner[]> | null = null;
 
-/** { supported, runners }. Several open pages share one look at the system. */
+/** { supported, runners, phone }. Several open pages share one look at the system. */
 export async function listRunners(options?: RunnerOptions): Promise<RunnerList> {
   if (process.platform !== "linux") return { supported: false, runners: [] };
   pending ??= scan(options).finally(() => (pending = null));
-  return { supported: true, runners: await pending };
+  const phone = options?.phone ? await phoneStatus(options.phone).catch(() => null) : null;
+  return { supported: true, runners: await pending, phone };
 }
 
 async function stillRuns({ pid, ticks }: Pick<Proc, "pid" | "ticks">): Promise<boolean> {

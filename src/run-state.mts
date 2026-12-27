@@ -108,7 +108,7 @@ export class RunState {
     return this.save();
   }
 
-  set<K extends "plan" | "outcome" | "prUrl" | "prError" | "check" | "artifactUrl" | "videoUrl" | "webVideoUrl" | "round" | "merge" | "open" | "baseSha" | "headSha">(key: K, value: Run[K]) {
+  set<K extends "phoneWait" | "plan" | "outcome" | "prUrl" | "prError" | "check" | "artifactUrl" | "videoUrl" | "webVideoUrl" | "round" | "merge" | "open" | "baseSha" | "headSha">(key: K, value: Run[K]) {
     this.run[key] = value;
     return this.save();
   }
@@ -139,6 +139,7 @@ export class RunState {
     this.run.status = status;
     this.run.error = error;
     this.run.finishedAt = now();
+    this.run.phoneWait = null;
     // A phase left running when the run ends did not finish.
     for (const p of this.run.phases) {
       if (p.status === "running") {
@@ -155,6 +156,7 @@ export class RunState {
     this.run.status = status;
     this.run.error = error;
     this.run.finishedAt = now();
+    this.run.phoneWait = null;
     for (const p of this.run.phases) {
       if (p.status === "running") {
         p.status = "failed";

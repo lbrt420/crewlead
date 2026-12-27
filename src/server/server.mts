@@ -15,7 +15,8 @@ import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } f
 import path from "node:path";
 import { prNumberOf, reviewRequest, ReviewError, tryMerge } from "./review.mts";
 import { continueRun, createLinearIssue, effectiveRun, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mts";
-import { baseRef, branchFor, config, configDir, configText, dataDir, demo, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mts";
+import { baseRef, branchFor, config, configDir, configText, dataDir, demo, hostPath, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mts";
+import { resolvePhoneSettings } from "../lib/phone.mts";
 import { leadCheckout } from "../chat/checkout.mts";
 import { demoLead } from "../chat/demo.mts";
 import { demoChanges } from "./demo-changes.mts";
@@ -491,7 +492,11 @@ const chats = new ChatService({
   issueText: (id) => readFile(path.join(issuesDir, `${id}.md`), "utf8").catch(() => null),
   startRun: demo ? async () => ({ id: "DEMO-12" }) : (o) => startRun({ ...o, repoRoot, runsDir, issuesDir }),
 });
-const runnerOptions = { agentAvd: config.phone?.avd ?? null };
+const runnerOptions = {
+  agentAvd: config.phone?.avd ?? null,
+  // The Runners page also shows who has the one agent phone and who waits for it.
+  phone: config.phone ? { settings: resolvePhoneSettings(config.phone, hostPath), dir: path.join(dataDir, "phone") } : null,
+};
 const demoStopped = new Set<string>();
 
 // A runner of the demo's sample file: how long it has been up, in place of a start time.

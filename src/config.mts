@@ -10,6 +10,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { errorCode, isBoolean, isNumber, isRecord, isString, isStringList } from "./lib/guards.mts";
+import { resolvePhoneSettings } from "./lib/phone.mts";
 import type { CheckerConfig, Config, CredentialKind, EgressConfig, LimitsConfig, PhoneConfig } from "./types.mts";
 
 export const toolDir = path.resolve(import.meta.dirname, "..");
@@ -210,6 +211,13 @@ export function checkConfig(raw: unknown): Config {
     if (phone.buildNetwork != null && !isString(phone.buildNetwork)) problems.push('"phone.buildNetwork" must be text');
     // The bridge connects to these, and a port given as text would be read as a socket path.
     for (const key of ["port", "apiPort"]) if (phone[key] !== undefined && !isNumber(phone[key])) problems.push(`"phone.${key}" must be a number`);
+    // The phone's own keys: names, ports, the wait, and the flag for the unsafe network mode.
+    try {
+      resolvePhoneSettings(phone, expand);
+    } catch (err) {
+      const text = (err as Error).message.replace(/^config /, "");
+      if (!problems.some((p) => p.startsWith(text.split(" must ")[0]))) problems.push(text);
+    }
   }
   const rawServices = section("services");
   const rawWeb = field(top, "web", "web", isRecord, "an object or null", null);

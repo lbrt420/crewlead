@@ -45,15 +45,24 @@ export interface ServicesConfig {
 }
 
 /**
- * "phone": the agent phone and its app build. The build keys are checked where
- * they are used (lib/app-build.mts), so they stay unknown here.
+ * "phone": the agent phone and its app build (see docs/phone.md). The phone's
+ * own keys are checked by lib/phone.mts when the config is read. The build
+ * keys are checked where they are used (lib/app-build.mts), so they stay
+ * unknown here.
  */
 export interface PhoneConfig {
   sdk?: string;
   avd?: string;
+  avdHome?: string;
   port?: number;
   apiPort?: number;
   package?: string;
+  gpu?: string;
+  // How long a walkthrough waits in line for the phone, and how long the phone may take to start.
+  waitMinutes?: number;
+  bootSeconds?: number;
+  // Accepts an emulator on this computer's own network. Off unless true.
+  unsafeShareHostNetwork?: boolean;
   buildAllow?: string[];
   buildNetwork?: string | null;
   [key: string]: unknown;
@@ -356,6 +365,9 @@ export interface RunRecord {
   error?: string | null;
   ship?: Ship | null;
   merge?: MergeState | null;
+  // Set while the walkthrough waits in line for the agent phone: who has it,
+  // how many runs are ahead, and since when this one waits.
+  phoneWait?: { holder: string; ahead: number; since: string } | null;
   // 1 for the first attempt; each change request from the owner adds one.
   iteration?: number;
   feedback?: Feedback[];
@@ -412,9 +424,24 @@ export interface Runner {
   ports: number[];
 }
 
+/** The one agent phone, as the Runners page shows it. */
+export interface PhoneStatus {
+  avd: string;
+  // False: the emulator shares this computer's network ("phone.unsafeShareHostNetwork").
+  isolated: boolean;
+  // False: a run that asks for the phone is refused, for the reasons in `problems`.
+  ready: boolean;
+  problems: string[];
+  holder: { runId: string; since: string } | null;
+  // Next first.
+  waiting: { runId: string; since: string }[];
+}
+
 export interface RunnerList {
   supported: boolean;
   runners: Runner[];
+  // Null or left out: this crewlead has no phone.
+  phone?: PhoneStatus | null;
 }
 
 // ---------- chats ----------
