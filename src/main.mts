@@ -30,6 +30,7 @@ import { findModel } from "./models.mts";
 import { scopeOf, wasBuilt } from "./pipeline.mts";
 import { WorkflowStore } from "./workflows.mts";
 import { heldBack, isSensitivePath, PrError, pushAndOpenPr } from "./pr.mts";
+import { prNumberOf, pullState } from "./server/review.mts";
 import { CHECK_HELD_MESSAGE, holdReason, standingHold } from "./checker/hold.mts";
 import { readChanges } from "./checker/input.mts";
 import { CheckerKeys, KEYS_FILE } from "./checker/keys.mts";
@@ -42,6 +43,9 @@ import { makeWalkthroughVideo } from "./lib/voiceover.mts";
 import { CloneError, createBranchDoor, createRunClone, dropLinkedPaths, fetchAgentBranch, fetchAgentBranchSync, removeRunClone, retireRunClone, sealRunClone } from "./lib/run-clone.mts";
 import { safeGit } from "./lib/safe-git.mts";
 import { parseRunRecord } from "./lib/guards.mts";
+import { resolvePhoneSettings } from "./lib/phone.mts";
+import { HOLD_END_TEXT, holdEnd, holdSocket, removeHoldNote, writeHoldNote } from "./lib/phone-hold.mts";
+import type { HoldEnd } from "./lib/phone-hold.mts";
 import type { NamedStep } from "./types.mts";
 import { readFromAgentDir } from "./lib/safe-write.mts";
 import { buildEgressEnv, egressEnabled, startBuildEgress, startEgress, stopBuildEgressSync, stopEgressSync, withoutCredentials, type RunEgress } from "./lib/egress.mts";
@@ -293,7 +297,9 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
       }
     };
     const over = limits.tripped();
-    step("Writing the run's status", () =>
+    // A run that only keeps its phone on is finished: its status stays.
+    if (holding) removeHoldNote(dataDir, issueId!);
+    else step("Writing the run's status", () =>
       state.endSync(over || !stopped ? "failed" : "stopped", over?.message ?? (stopped ? "Stopped from the dashboard" : `Interrupted (${signal})`)),
     );
     // The commits so far exist only in the clone. It stays on disk either
@@ -502,6 +508,66 @@ async function independentCheck(step: Step, headSha: string | null): Promise<str
   return held;
 }
 
+// After the run: the phone, the sandbox and the backend in it stay on, and
+// the owner uses the app from the dashboard. The run is finished by then and
+// its file is no longer written here: the dashboard owns it from now on.
+let holding = false;
+// Set once the run wrote "done".
+let finished = false;
+async function holdPhoneForOwner() {
+  const settings = config.phone ? resolvePhoneSettings(config.phone, hostPath) : null;
+  if (!bridge || !settings || !settings.holdMs || !bridge.phoneRunning() || stopping) return;
+  // The run's clocks are for agents. The hold has its own.
+  limits.finish();
+  holding = true;
+  const since = Date.now();
+  const startedAt = state.run.startedAt;
+  writeHoldNote(dataDir, {
+    issueId: issueId!,
+    token: await bridge.handToOwner(holdSocket(dataDir, issueId!)),
+    since: new Date(since).toISOString(),
+    until: new Date(since + settings.holdMs).toISOString(),
+  });
+  console.log(`The phone stays on for the owner, for up to ${Math.round(settings.holdMs / 3_600_000)} hours.`);
+  let why: HoldEnd | null = null;
+  let pr = "OPEN";
+  let asked = 0;
+  try {
+    while (!why) {
+      await new Promise((r) => setTimeout(r, 5_000));
+      // Read only: another attempt has a new start time, the PR is opened by the dashboard.
+      const now = parseRunRecord(await readFile(path.join(dataDir, "runs", `${issueId}.json`), "utf8").catch(() => ""));
+      // GitHub knows a merge by hand too. Asked once a minute; no answer changes nothing.
+      const n = prNumberOf(now?.prUrl);
+      if (n && Date.now() - asked >= 60_000) {
+        asked = Date.now();
+        pr = await pullState(n, repoRoot).then((p) => p.state, () => pr);
+      }
+      why = holdEnd({
+        now: Date.now(),
+        since,
+        lastUse: bridge.lastUse(),
+        waiting: bridge.waiting(),
+        idleMs: settings.idleMs,
+        maxMs: settings.holdMs,
+        stopping,
+        merged: pr === "MERGED" || now?.merge?.status === "merged",
+        closed: pr === "CLOSED",
+        continued: !now || now.startedAt !== startedAt,
+        phoneRunning: bridge.phoneRunning(),
+      });
+    }
+  } finally {
+    removeHoldNote(dataDir, issueId!);
+    console.log(`The phone goes off: ${why ? HOLD_END_TEXT[why] : "the run ended"}.`);
+  }
+}
+
+const givePhoneBack = async () => {
+  if (!bridge?.phoneRunning()) return;
+  await bridge.givePhone().catch((err) => console.error(`Giving the phone back failed: ${err instanceof Error ? err.message : String(err)}`));
+};
+
 // One phone for every run. This run waits in line here, before the step's own
 // clock starts: time spent waiting counts against the run's limit only, never
 // against the step's. A walk without the phone still runs, and its app checks
@@ -707,15 +773,18 @@ try {
           // Only the last walk is kept on video: it shows the version that ships.
           if (step.kind === "walkthrough") bridge?.resetRecording();
           const withPhone = step.kind === "walkthrough" && usesPhone;
+          // The phone outlives its walk, so that the owner can use it after
+          // the last one. It goes back as soon as a step follows that is not a
+          // walk: other runs get it while this one fixes what the walk found.
           if (withPhone) await waitForPhone(step);
+          else await givePhoneBack();
           let result: Awaited<ReturnType<typeof agentRun>>;
           try {
             result = await agentRun(step, args);
             if (step.kind === "walkthrough") await film();
-          } finally {
-            // The phone goes back after every walk, so other runs get it while
-            // this one fixes what the walk found.
-            if (withPhone) await bridge?.givePhone().catch((err) => console.error(`Giving the phone back failed: ${err instanceof Error ? err.message : String(err)}`));
+          } catch (err) {
+            await givePhoneBack();
+            throw err;
           }
           // Also for steps that must not commit: whatever they did commit
           // counts, so the branch and the dashboard agree.
@@ -780,6 +849,7 @@ try {
 
       limits.check();
       await state.end("done");
+      finished = true;
       // Auto PR is read at the end, so flipping it mid run still counts. A run
       // that still needs a human never opens its PR by itself.
       // "Fix review comments" pushes on its own: the owner asked for push and
@@ -828,6 +898,9 @@ try {
         );
       }
       console.log(`\nDone (${state.run.outcome}). Inspect with: git log --oneline ${baseBranch}..${branch}`);
+      // The run is finished and its file belongs to the dashboard now: no
+      // problem with the phone may change how the run ended.
+      await holdPhoneForOwner().catch((err) => console.error(`Keeping the phone on failed: ${err instanceof Error ? err.message : String(err)}`));
     }
   } finally {
     await sandbox.close();
@@ -835,6 +908,9 @@ try {
 } catch (err) {
   // A stop already wrote the final status; the error is the torn down sandbox.
   if (stopping) process.exit(130);
+  // After "done" the run file is the dashboard's: a late problem (the
+  // sandbox would not close) is logged and changes nothing in it.
+  if (finished) throw err;
   // The original error matters more than a failed status write.
   await state.end("failed", err instanceof Error ? err.message : String(err)).catch(() => {});
   throw err;

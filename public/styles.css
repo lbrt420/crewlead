@@ -5526,6 +5526,51 @@ button.tool-row:focus-visible {
   object-fit: contain;
 }
 
+/* ---------- the owner's hands on a phone that stays on ---------- */
+
+.live-hands {
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  transition: box-shadow 160ms ease;
+}
+
+.live-hands .live-screen {
+  pointer-events: none;
+}
+
+.live-hands:focus-visible {
+  outline: 2px solid var(--rail-accent);
+  outline-offset: 3px;
+}
+
+.live-hands.is-off {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.hands-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+  width: min(100%, 420px);
+}
+
+.hands-row .hands-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.hands-note {
+  max-width: 420px;
+  text-align: center;
+}
+
+.live-stamp[data-tone="error"] {
+  color: var(--amber);
+}
+
 /* ---------- review fixes and auto merge ---------- */
 
 .merge-line {

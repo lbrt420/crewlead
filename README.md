@@ -239,6 +239,7 @@ Off by default. With `phone` set in `config.json`, a walkthrough can try an Andr
 - **One phone for the whole dashboard.** One run uses it at a time. A second run's walkthrough shows "Waiting for the phone (in use by ABC-12)" and waits its turn, up to `phone.waitMinutes`.
 - **Clean for every run.** Each turn starts a new emulator from a saved clean snapshot and never saves. Apps, logins, files and port forwards of one run are gone for the next.
 - **Cut off from your computer.** The emulator runs in a network namespace of its own. The app reaches the backend of its run and nothing else: no local ports, no dashboard, no LAN, no internet.
+- **Yours after the run.** The phone stays on when the run ends, and the Live tab lets you tap, swipe and type on it from the dashboard. It goes off when the PR is merged, or gives way when another run waits and you are idle.
 - **Built in a container.** The app is built from the agent's branch in a throwaway container, never on your computer itself.
 
 Setup, in short:

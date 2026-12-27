@@ -23,7 +23,7 @@ import { buildApk, removeBuildContainersSync, resolveBuildSettings } from "./app
 import { bearerOk, inSubnet, phoneInput, SCREEN, shotName } from "./bridge-commands.mts";
 import { hostEnv } from "./host-env.mts";
 import { PhoneError, PhoneSession, resolvePhoneSettings, type PhoneSettings } from "./phone.mts";
-import { PhoneQueue } from "./phone-queue.mts";
+import { PhoneQueue, readQueueSync } from "./phone-queue.mts";
 import { writeIntoAgentDir } from "./safe-write.mts";
 import { createWebDriver, type WebDriver } from "./web-bridge.mts";
 
@@ -56,6 +56,20 @@ export interface DeviceBridge {
   // The same for a signal handler, where nothing async survives: the phone,
   // its port forward and a running build must not outlive a stopped run.
   closeSync: () => void;
+  /**
+   * The run's agents are done and the owner takes the phone over. Opens a
+   * unix socket at `socket` for the dashboard and returns a new secret. The
+   * old one is dropped and the network side answers nobody from then on, so
+   * nothing left running in the sandbox can watch or touch the phone while
+   * the owner uses it. Builds are off.
+   */
+  handToOwner: (socket: string) => Promise<string>;
+  /** Whether this run has a running phone right now. */
+  phoneRunning: () => boolean;
+  /** The time of the last request that used the phone. */
+  lastUse: () => number;
+  /** How many other runs are in line for the phone. */
+  waiting: () => number;
 }
 
 export type PhoneTurn = { ok: true; waitedMs: number } | { ok: false; reason: "busy" | "stopped" | "unavailable"; message: string; waitedMs: number };
@@ -92,7 +106,10 @@ export interface BridgeOptions {
 }
 
 export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge> {
-  const token = randomBytes(18).toString("hex");
+  let token = randomBytes(18).toString("hex");
+  let ownerOnly = false;
+  let ownerServer: { server: Server; socket: string } | null = null;
+  let lastUse = Date.now();
   // A config mistake should stop the run at its start, not at the first build.
   const phone: PhoneSettings | null = o.phone ? resolvePhoneSettings(config.phone, hostPath) : null;
   const buildSettings = phone ? resolveBuildSettings(config.phone, { apiPort: phone.apiPort, expand: hostPath }) : null;
@@ -115,7 +132,7 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
   let closing = false;
 
   // One request at a time: taps and builds must not interleave.
-  const serial = <T,>(fn: () => Promise<T>) => {
+  const inLine = <T,>(fn: () => Promise<T>) => {
     const next = busy.then(fn);
     busy = next.then(() => undefined, () => undefined);
     return next;
@@ -470,16 +487,28 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
     return parsed as Record<string, unknown>;
   }
 
-  async function handle(req: IncomingMessage, res: ServerResponse) {
+  async function handle(req: IncomingMessage, res: ServerResponse, fromOwner = false) {
     const send = (status: number, data: unknown) => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(data));
     };
     // Two locks: the caller sits on this run's own network, and it knows this run's secret.
-    if (!inSubnet(req.socket.remoteAddress, subnet)) return send(403, { error: "forbidden" });
+    // The owner's side is a unix socket in a folder only the owner can enter.
+    // Once it is open the network side is shut: the agents' time is over.
+    if (fromOwner ? !ownerOnly : ownerOnly || !inSubnet(req.socket.remoteAddress, subnet)) return send(403, { error: "forbidden" });
     if (!bearerOk(req.headers.authorization, token)) return send(401, { error: "unauthorized" });
     const url = new URL(req.url ?? "/", "http://bridge");
     const route = `${req.method} ${url.pathname}`;
+    // The dashboard asks for the screen every second while its tab is open.
+    // Only a touch counts as use, or an open tab would keep the phone forever.
+    if (route !== "GET /screen") lastUse = Date.now();
+    // A request let in before the owner took over must not act after it: its
+    // body may arrive late, and it may wait in line behind other requests.
+    const serial = <T,>(fn: () => Promise<T>) =>
+      inLine(() => {
+        if (!fromOwner && ownerOnly) throw new PhoneError("This run is over.");
+        return fn();
+      });
     if (url.pathname.startsWith("/web/")) {
       if (!web) return send(404, { error: "no_browser", message: "This run has no browser: its scope has no web part." });
       lastDevice = "web";
@@ -520,6 +549,8 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       }
       switch (route) {
         case "POST /app/build":
+          // The owner looks at what the run checked, not at a new build.
+          if (ownerOnly) return send(409, { error: "build_unavailable", message: "This run is over." });
           return send(200, await serial(build));
         case "POST /app/restart":
           return send(
@@ -574,7 +605,33 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
 
   return {
     url: `http://${gateway}:${port}`,
+    // The first secret, for the sandbox. `handToOwner` replaces it.
     token,
+    handToOwner: async (socket) => {
+      ownerOnly = true;
+      token = randomBytes(18).toString("hex");
+      lastUse = Date.now();
+      // The network side is over: no new caller, and none that is still sending.
+      server.closeAllConnections();
+      server.close();
+      await mkdir(path.dirname(socket), { recursive: true, mode: 0o700 });
+      rmSync(socket, { force: true });
+      const mine = createServer((req, res) => {
+        handle(req, res, true).catch(() => {
+          if (!res.headersSent) res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "bad_request" }));
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        mine.once("error", reject);
+        mine.listen(socket, resolve);
+      });
+      ownerServer = { server: mine, socket };
+      return token;
+    },
+    phoneRunning: () => Boolean(session?.running) && !giving,
+    lastUse: () => lastUse,
+    waiting: () => readQueueSync(path.join(o.phoneDir, "queue")).waiting.length,
     narration,
     recordings,
     web: web ? { recordings: web.recordings, narration: webNarration } : null,
@@ -597,10 +654,18 @@ export async function startDeviceBridge(o: BridgeOptions): Promise<DeviceBridge>
       await taking?.catch(() => {});
       await givePhone();
       await web?.close().catch(() => {});
+      if (ownerServer) {
+        const { server: mine, socket } = ownerServer;
+        ownerServer = null;
+        mine.closeAllConnections();
+        await new Promise((r) => mine.close(r));
+        rmSync(socket, { force: true });
+      }
       await new Promise((r) => server.close(r));
     },
     closeSync: () => {
       if (liveTimer) clearInterval(liveTimer);
+      if (ownerServer) rmSync(ownerServer.socket, { force: true });
       closing = true;
       building?.abort();
       const quiet = (what: string, fn: () => void) => {

@@ -18,6 +18,8 @@ import { retireRunClone, sweepClones } from "../lib/run-clone.mts";
 import { removeBuildCache } from "../lib/app-build.mts";
 import { reportLines, sweepAged, sweepDocker } from "../lib/cleanup.mts";
 import { sweepPhone } from "../lib/phone.mts";
+import { readHoldNote } from "../lib/phone-hold.mts";
+import { processStart } from "../lib/phone-queue.mts";
 import { asList, dig, errorCode, errorText, isRecord, isString, parseRunRecord } from "../lib/guards.mts";
 import type { CloneFate } from "../lib/run-clone.mts";
 import type { Attempt, IssueSummary, RunRecord, Scope, Ship, StoredPhase, Workflow } from "../types.mts";
@@ -220,6 +222,26 @@ async function branchExists(repoRoot: string, branch: string): Promise<boolean> 
   }
 }
 
+/**
+ * Ends the phone a finished run keeps on for the owner, and waits until its
+ * process is gone. The process is found by its note, which names its start
+ * time, so a pid handed out again is never signalled.
+ */
+export async function endPhoneHold(issueId: string, waitMs = 60_000): Promise<boolean> {
+  const note = readHoldNote(dataDir, issueId);
+  if (!note) return false;
+  try {
+    process.kill(note.pid, "SIGTERM");
+  } catch {
+    return false;
+  }
+  // The note goes first and the sandbox after it: only the end of the process
+  // itself says that the next attempt can have the same container names.
+  const until = Date.now() + waitMs;
+  while (Date.now() < until && processStart(note.pid) === note.start) await new Promise((r) => setTimeout(r, 500));
+  return true;
+}
+
 // "done" is written before the run's process has closed its sandbox, fetched
 // its branch out of the clone and pushed any auto PR.
 async function stillFinishing(run: RunRecord | null): Promise<boolean> {
@@ -360,6 +382,10 @@ async function doStartRun({ issueId: givenId = null, brief = null, briefOnly = f
   }
   const branch = branchFor(issueId);
   const earlier = await readFile(path.join(runsDir, `${issueId}.json`), "utf8").then(parseRunRecord, () => null);
+  // Not ended here: a new run of a finished issue is refused below anyway.
+  if (readHoldNote(dataDir, issueId)) {
+    throw new LaunchError(409, "phone_on", `${issueId} still has its phone on. Turn the phone off on its Live tab first.`);
+  }
   if (await stillFinishing(earlier)) {
     throw new LaunchError(409, "still_finishing", `${issueId} is still closing its sandbox. Try again in a minute.`);
   }
@@ -481,6 +507,17 @@ async function doContinueRun({ issueId, text, steps = null, repoRoot, runsDir, s
   }
   // "done" is written before the old process closes its sandbox, its Mongo
   // and Redis (same names as the next attempt's) and any auto PR push.
+  // A new attempt takes over the phone the last one kept on for the owner.
+  // Only after what could still refuse this attempt, so a refused click does
+  // not cost the owner their phone.
+  if (readHoldNote(dataDir, issueId)) {
+    if (!prev.branch || !(await branchExists(repoRoot, prev.branch))) throw new LaunchError(404, "branch_missing", `Branch ${prev.branch} no longer exists`);
+    if (!(await stat(path.join(dataDir, "issues", `${issueId}.md`)).catch(() => null))) throw new LaunchError(404, "issue_missing", `The issue text for ${issueId} is gone`);
+    const busy = (await readRuns(runsDir)).map((r) => effectiveRun(r)).filter((r) => r.status === "running" || r.status === "queued").length;
+    const { maxAgents: most } = await readSettings(path.dirname(runsDir));
+    if (busy >= most) throw new LaunchError(409, "at_capacity", `${busy} of ${most} agents busy. Raise the limit in Settings or wait.`);
+    await endPhoneHold(issueId);
+  }
   if (await stillFinishing(prev)) {
     throw new LaunchError(409, "still_finishing", `${issueId} is still closing its sandbox. Try again in a minute.`);
   }

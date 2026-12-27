@@ -99,6 +99,8 @@ without the phone and marks the app steps for you.
 | `gpu` | `host` | The emulator's `-gpu` mode. `swiftshader_indirect` on a computer without a usable GPU. Prepare again after you change it. |
 | `waitMinutes` | `30` | How long a walkthrough waits in line for the phone. `0`: do not wait. |
 | `bootSeconds` | `180` | How long the phone may take to start from its baseline. |
+| `holdHours` | `12` | The longest the phone stays on for you after a run. `0`: it goes off with the walkthrough. |
+| `idleMinutes` | `10` | With another run in line, your phone gives way after this long untouched. |
 | `unsafeShareHostNetwork` | `false` | See "If the namespace can not be made". |
 
 The build keys (`buildImage`, `buildFiles`, `buildCache`, `buildAllow`,
@@ -134,6 +136,39 @@ How the line works: each waiting run puts a numbered ticket file into
 is alive. A process is named by its pid and its start time, so a pid the
 system hands out again is never taken for an old holder. There is no lock
 file that somebody has to break.
+
+## Use the phone yourself after a run
+
+When a run ends with its phone still on (its last step with the phone was a
+walkthrough), the phone is not given back. It stays on, together with the
+run's sandbox and the backend in it, and the run's **Live** tab turns into
+the phone: click to tap, drag to swipe, type on the picture or in the field,
+and use the Back, Home, Enter and Delete buttons. It is the phone as the
+agent left it, with the same login and the same data.
+
+It goes off, and the sandbox with it, when:
+
+- the pull request is merged or closed
+- you start the run again (Request changes, Fix review comments)
+- you press "Turn the phone off"
+- another run waits in line and you have not touched the phone for
+  `phone.idleMinutes`
+- `phone.holdHours` are over
+
+After that the only way back is a new walkthrough: the app needs the run's
+backend, and that is gone with the sandbox.
+
+What changes for safety while you hold it:
+
+- The agents' secret for the bridge is dropped and the bridge answers nobody
+  on the network any more. Whatever an agent left running in the sandbox can
+  not watch the screen or type while you do.
+- Your taps go from your paired browser to the dashboard, and from there
+  over a unix socket in the data folder (owner only) to the run's bridge.
+  The secret for it never leaves your computer.
+- You get the same few commands an agent has. No shell, no install, no build.
+- The sandbox, its database and its backend keep running and keep using
+  memory until the phone goes off.
 
 ## Clean state for every run
 

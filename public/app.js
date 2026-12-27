@@ -293,6 +293,8 @@ function normalizeRun(raw) {
     artifactUrl: safeUrl(raw.artifactUrl),
     // The same page at an address the sandboxed Report frame can load.
     reportFrameUrl: safeUrl(raw.reportFrameUrl),
+    // Set while this finished run keeps its phone on for the owner.
+    phoneHold: typeof raw.phoneHold?.until === "string" ? { until: raw.phoneHold.until } : null,
     videoUrl: safeUrl(raw.videoUrl),
     webVideoUrl: safeUrl(raw.webVideoUrl),
     error: text(raw.error),

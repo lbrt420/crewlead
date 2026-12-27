@@ -14,9 +14,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { prNumberOf, reviewRequest, ReviewError, tryMerge } from "./review.mts";
-import { continueRun, createLinearIssue, effectiveRun, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mts";
+import { continueRun, createLinearIssue, effectiveRun, endPhoneHold, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mts";
 import { baseRef, branchFor, config, configDir, configText, dataDir, demo, hostPath, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mts";
 import { resolvePhoneSettings } from "../lib/phone.mts";
+import { callHeldPhone, readHoldNote } from "../lib/phone-hold.mts";
 import { leadCheckout } from "../chat/checkout.mts";
 import { demoLead } from "../chat/demo.mts";
 import { demoChanges } from "./demo-changes.mts";
@@ -95,6 +96,10 @@ async function listRuns(): Promise<RunRecord[]> {
     .filter((r) => r !== null)
     // Fixture runs are frozen in time; only real runs get the liveness check.
     .map((r) => (demo ? sampleDates(r) : effectiveRun(r)))
+    .map((r) => {
+      const hold = demo || !config.phone ? null : readHoldNote(dataDir, r.id);
+      return hold ? { ...r, phoneHold: { since: hold.since, until: hold.until } } : r;
+    })
     .sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
 }
 
@@ -482,7 +487,8 @@ const chats = new ChatService({
   store: chatStore,
   engine,
   // A reused pid must not hold the news back forever.
-  settled: (run) => typeof run.pid !== "number" || !pidAlive(run.pid) || Date.now() - Date.parse(run.finishedAt ?? "") > 15 * 60_000,
+  // A run that only keeps its phone on for the owner is as finished as it gets.
+  settled: (run) => typeof run.pid !== "number" || !pidAlive(run.pid) || readHoldNote(dataDir, run.id) !== null || Date.now() - Date.parse(run.finishedAt ?? "") > 15 * 60_000,
   fileIssue: demo ? async () => ({ id: "DEMO-21", url: "https://linear.app/" }) : process.env.LINEAR_API_KEY ? createLinearIssue : null,
   stopRunners: async (ids) => {
     if (!demo) return stopRunners(ids, runnerOptions);
@@ -662,7 +668,9 @@ const server = createServer(async (req, res) => {
     if (req.method !== "GET") {
       // No CSRF from other sites: a state change must come from this page.
       if (!sameOrigin(req)) return send(res, 403, { error: "forbidden" });
-      res.on("finish", () => audit(who.actor, `${req.method} ${url.pathname}`, res.statusCode));
+      // Every touch on a held phone would bury the log: only its stop is written down.
+      const touch = /^\/api\/runs\/[^/]+\/phone\/(tap|swipe|text|key)$/.test(url.pathname);
+      if (!touch) res.on("finish", () => audit(who.actor, `${req.method} ${url.pathname}`, res.statusCode));
     }
 
     if (req.method === "POST" && url.pathname === "/api/runs") {
@@ -744,6 +752,43 @@ const server = createServer(async (req, res) => {
       if (demo) return send(res, 202, { id: issueId, status: "queued", iteration: (run.iteration ?? 1) + 1 });
       const { text, threadIds } = await reviewRequest(pr, repoRoot);
       return send(res, 202, await continueRun({ issueId, text, repoRoot, runsDir, ship: { pr, prUrl, threadIds } }));
+    }
+
+    // The owner's hands on a phone that a finished run keeps on. The same
+    // few commands an agent has, sent on to that run's bridge with its
+    // secret, which stays on this computer.
+    const phoneMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/phone\/(screen|tap|swipe|text|key|restart|stop)$/);
+    if (phoneMatch) {
+      const [, issueId, what] = phoneMatch;
+      if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      const wantsGet = what === "screen";
+      if (req.method !== (wantsGet ? "GET" : "POST")) return send(res, 405, { error: "method_not_allowed" });
+      const hold = demo ? null : readHoldNote(dataDir, issueId);
+      if (!hold) return send(res, 409, { error: "no_phone", message: "This run's phone is off." });
+      if (what === "stop") {
+        void endPhoneHold(issueId);
+        return send(res, 200, { stopping: true });
+      }
+      const body = wantsGet || what === "restart" ? undefined : JSON.stringify(await readJsonObject(req, 4 * 1024));
+      let answer: Awaited<ReturnType<typeof callHeldPhone>>;
+      try {
+        answer = await callHeldPhone(hold, wantsGet ? "GET" : "POST", what === "restart" ? "/app/restart" : `/${what}`, body);
+      } catch {
+        return send(res, 502, { error: "phone_unreachable", message: "The phone did not answer." });
+      }
+      const ok = answer.status >= 200 && answer.status < 300;
+      if (wantsGet && ok && answer.type === "image/png") {
+        res.writeHead(200, { "content-type": "image/png", "cache-control": "no-store" });
+        return res.end(answer.body);
+      }
+      let data: unknown = { error: "failed" };
+      try {
+        data = JSON.parse(answer.body.toString("utf8"));
+      } catch {
+        // Not JSON: the plain "failed" stands.
+      }
+      // The bridge's own refusals of this server (a wrong secret) are no news for the page.
+      return send(res, ok ? 200 : answer.status === 400 ? 400 : answer.status === 409 ? 409 : 502, isRecord(data) ? { ok: data.ok, error: data.error, message: data.message, typed: data.typed } : { error: "failed" });
     }
 
     const stopMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/stop$/);

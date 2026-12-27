@@ -43,6 +43,10 @@ export interface PhoneSettings {
   isolation: Isolation;
   waitMs: number;
   bootMs: number;
+  /** The longest the phone stays on for the owner after a run. 0: it does not stay on. */
+  holdMs: number;
+  /** With a run in line, the owner's phone gives way after this long unused. */
+  idleMs: number;
 }
 
 const AVD = /^[A-Za-z0-9][\w.-]{0,60}$/;
@@ -90,6 +94,8 @@ export function resolvePhoneSettings(raw: Record<string, unknown> | null | undef
     isolation: unsafe === true ? "host" : "netns",
     waitMs: int("waitMinutes", 30, 0, 600) * 60_000,
     bootMs: int("bootSeconds", 180, 20, 900) * 1000,
+    holdMs: int("holdHours", 12, 0, 168) * 3_600_000,
+    idleMs: int("idleMinutes", 10, 1, 600) * 60_000,
   };
 }
 

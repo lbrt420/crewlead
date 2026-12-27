@@ -20,6 +20,7 @@ import {
   tokensTitle,
 } from "/ui.js";
 import { setupChanges } from "/changes.js";
+import { phoneHands } from "/phone-hands.js";
 
 // A new tab (a live phone or browser stream, say) is one entry here plus
 // a panel with the id "panel-<key>" in index.html.
@@ -636,9 +637,12 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
   let liveImg = null;
   let liveStamp = null;
   let liveTimer = null;
+  // The owner's own phone, while a finished run keeps it on.
+  let hands = null;
 
   function liveMode() {
     if (!run) return "none";
+    if (run.phoneHold) return "hands";
     if (run.videoUrl || run.webVideoUrl) return "video";
     if (isActive(run) && usesPhone(run)) return "live";
     return usesPhone(run) ? "ended" : "nophone";
@@ -660,6 +664,9 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
     renderInto(panel, JSON.stringify([run?.id, mode, run?.videoUrl, run?.webVideoUrl, inLine]), () => {
       liveImg = null;
       liveStamp = null;
+      hands?.stop();
+      hands = mode === "hands" ? phoneHands(run) : null;
+      if (hands) return hands.el;
       if (mode === "video") {
         const film = (src, label, wide) =>
           src
@@ -702,6 +709,9 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
   // Polls only while the Live tab shows a running phone, and swaps in a new
   // frame after it loaded so the picture never flashes empty.
   function paintLiveTimer() {
+    // The owner's phone is only asked for frames while it is looked at.
+    if (hands && activeTab() === "live" && !document.hidden) hands.start();
+    else hands?.stop();
     const want = liveMode() === "live" && activeTab() === "live" && !document.hidden;
     if (want && !liveTimer) {
       refreshLive();

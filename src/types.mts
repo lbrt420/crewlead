@@ -61,6 +61,10 @@ export interface PhoneConfig {
   // How long a walkthrough waits in line for the phone, and how long the phone may take to start.
   waitMinutes?: number;
   bootSeconds?: number;
+  // After a run the phone stays on for the owner: for how long at most, and
+  // how long unused before a waiting run gets it.
+  holdHours?: number;
+  idleMinutes?: number;
   // Accepts an emulator on this computer's own network. Off unless true.
   unsafeShareHostNetwork?: boolean;
   buildAllow?: string[];
@@ -365,6 +369,8 @@ export interface RunRecord {
   error?: string | null;
   ship?: Ship | null;
   merge?: MergeState | null;
+  /** Set by the dashboard, never stored: this run keeps its phone on for the owner. */
+  phoneHold?: { since: string; until: string } | null;
   // Set while the walkthrough waits in line for the agent phone: who has it,
   // how many runs are ahead, and since when this one waits.
   phoneWait?: { holder: string; ahead: number; since: string } | null;
