@@ -1,0 +1,25 @@
+{
+  "name": "Bookshop app",
+  "repo": "~/code/bookshop-app",
+  "baseBranch": "main",
+  "issuePrefix": "ABC",
+  "github": "me/bookshop-app",
+  "reviewBot": null,
+  "sensitivePaths": [],
+  "sandbox": {
+    "image": "crewlead-sandbox-flutter:local",
+    "cloneDepth": 1,
+    "stepMinutes": 60,
+    "runMinutes": 240,
+    "diskGb": 20,
+    "minFreeGb": 10,
+    "cleanupDays": 0,
+    "install": ["flutter pub get"],
+    "mounts": [],
+    "egress": { "enabled": true, "allow": ["pub.dev"], "ports": [], "credential": "oauth" }
+  },
+  "checker": { "maxDiffKb": 200, "timeoutSeconds": 180 },
+  "services": { "mongo": false, "redis": false },
+  "web": null,
+  "phone": null
+}

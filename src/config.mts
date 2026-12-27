@@ -230,7 +230,7 @@ export function checkConfig(raw: unknown): Config {
     sensitivePaths: field(top, "sensitivePaths", "sensitivePaths", isStringList, "a list of patterns", []),
     sandbox: {
       ...rawSandbox,
-      image: inSandbox("image", isString, "an image name", "crewlead:local"),
+      image: inSandbox("image", isImageName, "an image name", "crewlead:local"),
       memory: inSandbox("memory", isString, 'text like "8g"', "8g"),
       cpus: Number(inSandbox("cpus", isCount, "a number", 4)),
       cloneDepth: isNumber(depth) ? depth : 1,

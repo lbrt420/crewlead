@@ -40,6 +40,20 @@ The owner wrote this for you:
 
 {{SANDBOX}}
 
+# Tools in this sandbox
+
+Looked up in the sandbox just now:
+
+!`for t in node npm pnpm yarn bun deno python3 pip uv go cargo java gradle mvn dotnet ruby bundle php composer flutter dart swift make; do command -v $t >/dev/null 2>&1 && printf '%s ' $t; done; echo`
+
+- A tool on that line is installed. Use it for the project's own checks
+  (analyzer or type check, tests, formatter), also when a note elsewhere says
+  the sandbox does not have it.
+- A tool that is not on that line is not installed, and the sandbox cannot
+  download it: it reaches only the package hosts the owner allowed. Do not
+  try to install it. Write the code carefully and name every check you could
+  not run, so the owner knows what is left to run.
+
 # Coding standards
 
 {{STANDARDS}}
