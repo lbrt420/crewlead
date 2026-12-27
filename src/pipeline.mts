@@ -3,7 +3,10 @@
 
 import { namedSteps } from "../public/workflow-rules.js";
 import { findModel } from "./models.mts";
+import { providerName } from "./checker/providers.mts";
 import type { OpenWork, Phase, Workflow } from "./types.mts";
+
+const checkBadge = (provider?: string, model?: string): string | null => (model ? `${providerName(provider)} ${model}` : null);
 
 // An earlier attempt left code that works enough to build on. A blocked or
 // stopped first attempt left nothing.
@@ -34,21 +37,23 @@ export function stepsToSkip(workflow: Pick<Workflow, "steps">, wanted: readonly 
   }
   if (!keep.size) throw new Error(`Name at least one step: ${steps.map((s) => s.label).join(", ")}.`);
   if (!built && !keep.has("implement")) throw new Error("No attempt finished building this yet, so Implement has to run.");
-  return steps.filter((s) => !keep.has(s.key)).map((s) => s.key);
+  // The independent check judges the commit of this attempt, so no attempt leaves it out.
+  return steps.filter((s) => !keep.has(s.key) && s.kind !== "check").map((s) => s.key);
 }
 
 export function initialPhases(workflow: Pick<Workflow, "steps">, skip: readonly string[] = []): Phase[] {
-  const rows: { key: string; label: string; model?: string; agent?: string }[] = [
+  const rows: { key: string; label: string; kind?: string; model?: string; provider?: string; agent?: string }[] = [
     { key: "setup", label: "Setup" },
     ...namedSteps(workflow.steps),
     { key: "pr", label: "Pull request" },
   ];
-  return rows.map(({ key, label, model, agent }) => ({
+  return rows.map(({ key, label, kind, model, provider, agent }) => ({
     key,
     label,
     status: skip.includes(key) ? "skipped" : "pending",
-    model: findModel(model)?.short ?? null,
-    agent: agent ?? null,
+    model: kind === "check" ? checkBadge(provider, model) : (findModel(model)?.short ?? null),
+    // The check is no agent: it has no feed and no log, and a lead never lists it as a step to run.
+    agent: kind === "check" ? null : (agent ?? null),
     round: 1,
     startedAt: null,
     finishedAt: null,

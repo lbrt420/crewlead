@@ -29,7 +29,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { MODELS } from "../models.mts";
 import { WorkflowError, WorkflowStore } from "../workflows.mts";
-import { PrError, pushAndOpenPr } from "../pr.mts";
+import { PrError, pushAndOpenPr, type Allowed } from "../pr.mts";
+import { ProviderError, testProvider } from "../checker/client.mts";
+import { CHECK_HELD_MESSAGE } from "../checker/hold.mts";
+import { CheckerError, CheckerKeys, KEYS_FILE } from "../checker/keys.mts";
+import { CUSTOM_ID } from "../checker/providers.mts";
 import { MAX_AGENTS_LIMIT, readSettings, writeSettings } from "../settings.mts";
 import { alertFor, ensurePushKeys, isPushEndpoint, publicKey, PushStore, sendEmptyPush, type Alert } from "./push.mts";
 import { failureBudget, hostAllowed, isHttps, isProxied, OwnerAuth, rateLimiter, sameOrigin } from "./auth.mts";
@@ -394,12 +398,12 @@ let fixtureSettings: Settings = { autoPr: false, maxAgents: 1 };
 // One PR at a time, so a double tap cannot push and open two PRs.
 let prLock: Promise<unknown> = Promise.resolve();
 
-async function openPrForRun(issueId: string, allowSensitive: boolean): Promise<RunRecord> {
+async function openPrForRun(issueId: string, allowed: Allowed): Promise<RunRecord> {
   const file = path.join(runsDir, `${issueId}.json`);
   const stored = parseRunRecord(await readFile(file, "utf8").catch(() => ""));
   if (!stored) throw new PrError(404, "run_not_found", `${issueId} has no run`);
   const run = effectiveRun(stored);
-  const { url } = await pushAndOpenPr({ repoRoot, run, allowSensitive });
+  const { url } = await pushAndOpenPr({ repoRoot, run, allowed });
   // The run process has ended (status done), so the server is the only writer.
   const updated: RunRecord = {
     ...run,
@@ -459,7 +463,9 @@ const getRun = async (id: string): Promise<RunRecord | null> => (await listRuns(
 // The demo writes nothing into the project folder.
 const demoDir = demo ? mkdtempSync(path.join(tmpdir(), "crewlead-demo-")) : null;
 const chatStore = new ChatStore(path.join(demoDir ?? dataDir, "chats"));
-const workflowStore = new WorkflowStore(demoDir ?? dataDir);
+// The demo keeps keys in memory: nothing is written, and no provider is ever called.
+const checkerKeys = new CheckerKeys(demo ? null : path.join(configDir, KEYS_FILE));
+const workflowStore = new WorkflowStore(demoDir ?? dataDir, { providerProblem: (id) => checkerKeys.problemFor(id) });
 const engine = new LeadEngine({
   store: chatStore,
   port,
@@ -539,6 +545,44 @@ async function workflowRoute(req: IncomingMessage, res: ServerResponse, url: URL
   else if (action === "default") await workflowStore.makeDefault(id);
   else return send(res, 404, { error: "not_found" });
   return send(res, 200, { ...(await workflowStore.read()), savedId: saved?.id ?? null });
+}
+
+const CHECKER_TEST_MS = 20_000;
+
+// The providers of the independent check and their keys. A key comes in once,
+// in the body of a save, and is never sent back: the list only says that one
+// is saved and how it ends. The audit line of a change holds the path alone.
+async function checkerRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+  const [, , , , id, action] = url.pathname.split("/");
+  const list = async () => ({ providers: await checkerKeys.list(), maxDiffKb: config.checker.maxDiffKb });
+  if (req.method === "GET" && !id) return send(res, 200, await list());
+  if (req.method !== "POST" || !id) return send(res, 405, { error: "method_not_allowed" });
+  if (action === "key") {
+    const body = await readJsonObject(req);
+    // The owner's own provider is saved with its name and address in one go.
+    if (id === CUSTOM_ID && ("name" in body || "baseUrl" in body)) await checkerKeys.setCustom(body);
+    else await checkerKeys.setKey(id, body.key);
+    return send(res, 200, await list());
+  }
+  if (action === "remove") {
+    if (id === CUSTOM_ID) await checkerKeys.removeCustom();
+    else await checkerKeys.removeKey(id);
+    return send(res, 200, await list());
+  }
+  if (action === "test") {
+    // Each one is a request to another company with the owner's key.
+    if (tooMany(res, "checker:test", 10)) return;
+    const provider = await checkerKeys.resolve(id);
+    if (!provider) return send(res, 409, { error: "checker_not_ready", message: id === CUSTOM_ID ? "Save the base URL first." : "Save a key first." });
+    if (demo) return send(res, 200, { ok: true, message: "The key works. This is the demo, so no request was sent." });
+    try {
+      return send(res, 200, { ok: true, message: await testProvider(provider, { timeoutMs: CHECKER_TEST_MS }) });
+    } catch (err) {
+      // Only the client's own wording: it holds no key and no raw answer.
+      return send(res, 200, { ok: false, message: err instanceof ProviderError ? err.message : `The request to ${provider.name} failed.` });
+    }
+  }
+  return send(res, 404, { error: "not_found" });
 }
 
 async function chatRoute(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -634,11 +678,15 @@ const server = createServer(async (req, res) => {
     if (req.method === "POST" && prMatch) {
       const issueId = prMatch[1];
       if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
-      // Empty body is fine (plain click); "allowSensitive" only after the user
-      // confirmed the second warning in the UI.
+      // Empty body is fine (plain click); "allowSensitive" and "allowCheck"
+      // only after the user confirmed the second warning in the UI. Each
+      // covers what the page showed: a hold it did not show still holds.
       const body = req.headers["content-length"] === "0" ? {} : await readJsonObject(req).catch((): Record<string, unknown> => ({}));
       const allowSensitive = body.allowSensitive === true;
+      const allowCheck = body.allowCheck === true;
       if (demo) {
+        const sample = await getRun(issueId);
+        if (sample?.prError?.check && !allowCheck) return send(res, 409, { error: "check_held", message: CHECK_HELD_MESSAGE, check: sample.prError.check });
         if (issueId.endsWith("-998") && !allowSensitive) {
           return send(res, 409, {
             error: "sensitive_paths",
@@ -650,7 +698,7 @@ const server = createServer(async (req, res) => {
         if (issueId.endsWith("-999")) return send(res, 502, { error: "push_failed", message: "git push failed: rejected" });
         return send(res, 200, { prUrl: `https://github.com/${config.github}/pull/${issueId.split("-")[1]}` });
       }
-      const next = prLock.then(() => openPrForRun(issueId, allowSensitive));
+      const next = prLock.then(() => openPrForRun(issueId, { sensitive: allowSensitive, check: allowCheck }));
       prLock = next.catch(() => {});
       return send(res, 200, await next);
     }
@@ -715,6 +763,8 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/workflows" || url.pathname.startsWith("/api/workflows/")) return await workflowRoute(req, res, url);
 
     if (url.pathname === "/api/chats" || url.pathname.startsWith("/api/chats/")) return await chatRoute(req, res, url);
+
+    if (url.pathname === "/api/checker/providers" || url.pathname.startsWith("/api/checker/providers/")) return await checkerRoute(req, res, url);
 
     if (req.method === "POST" && (url.pathname === "/api/push/subscribe" || url.pathname === "/api/push/unsubscribe")) {
       const body = await readJsonObject(req);
@@ -884,9 +934,9 @@ const server = createServer(async (req, res) => {
 
     return serveStatic(res, url.pathname);
   } catch (err) {
-    if (err instanceof LaunchError || err instanceof ChatError || err instanceof WorkflowError || err instanceof PrError || err instanceof ChangesError || err instanceof ReviewError) {
+    if (err instanceof LaunchError || err instanceof ChatError || err instanceof WorkflowError || err instanceof PrError || err instanceof ChangesError || err instanceof ReviewError || err instanceof CheckerError) {
       // A held back push names its files as data: the page lists them with their diffs.
-      const held = err instanceof PrError && err.files ? { files: err.files, filesTotal: err.filesTotal } : {};
+      const held = err instanceof PrError ? { ...(err.files ? { files: err.files, filesTotal: err.filesTotal } : {}), ...(err.check ? { check: err.check } : {}) } : {};
       return send(res, err.status, { error: err.code, message: err.message, ...held });
     }
     console.error(err);

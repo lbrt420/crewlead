@@ -63,6 +63,8 @@ export class RunState {
       files: init.carry?.files ?? [],
       prUrl: null,
       prError: null,
+      // Never carried over: a result is about one attempt's commit.
+      check: null,
       artifactUrl: init.carry?.artifactUrl ?? null,
       error: null,
       iteration: init.carry?.iteration ?? 1,
@@ -105,7 +107,7 @@ export class RunState {
     return this.save();
   }
 
-  set<K extends "plan" | "outcome" | "prUrl" | "prError" | "artifactUrl" | "videoUrl" | "webVideoUrl" | "round" | "merge" | "open" | "baseSha" | "headSha">(key: K, value: Run[K]) {
+  set<K extends "plan" | "outcome" | "prUrl" | "prError" | "check" | "artifactUrl" | "videoUrl" | "webVideoUrl" | "round" | "merge" | "open" | "baseSha" | "headSha">(key: K, value: Run[K]) {
     this.run[key] = value;
     return this.save();
   }

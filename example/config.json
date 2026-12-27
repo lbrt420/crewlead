@@ -17,6 +17,7 @@
     "mounts": [],
     "egress": { "enabled": true, "allow": ["registry.npmjs.org", "pub.dev"], "ports": [], "credential": "oauth" }
   },
+  "checker": { "maxDiffKb": 200, "timeoutSeconds": 180 },
   "services": { "mongo": false, "redis": false },
   "web": null,
   "phone": null

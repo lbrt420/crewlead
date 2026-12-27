@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { errorCode, isBoolean, isNumber, isRecord, isString, isStringList } from "./lib/guards.mts";
-import type { Config, CredentialKind, EgressConfig, LimitsConfig, PhoneConfig } from "./types.mts";
+import type { CheckerConfig, Config, CredentialKind, EgressConfig, LimitsConfig, PhoneConfig } from "./types.mts";
 
 export const toolDir = path.resolve(import.meta.dirname, "..");
 export const demo = Boolean(process.env.CREWLEAD_DEMO);
@@ -64,6 +64,10 @@ export const LIMIT_DEFAULTS: LimitsConfig = {
   // Build caches and walkthrough work files older than this are removed. 0: never.
   cleanupDays: 0,
 };
+
+// The independent check (see docs/checker.md): how much diff goes to the other
+// provider, and how long the whole step may take.
+export const CHECKER_DEFAULTS: CheckerConfig = { maxDiffKb: 200, timeoutSeconds: 180 };
 
 // What an app build may fetch from when the sandbox has a gateway: package
 // hosts for Flutter, Gradle and the Android SDK. Not part of the sandbox's own
@@ -210,6 +214,8 @@ export function checkConfig(raw: unknown): Config {
   const rawServices = section("services");
   const rawWeb = field(top, "web", "web", isRecord, "an object or null", null);
   const rawVoice = field(top, "voice", "voice", isRecord, "an object or null", null);
+  const rawChecker = section("checker");
+  const inRange = (min: number, max: number) => (v: unknown): v is number => isNumber(v) && v >= min && v <= max;
 
   const config: Config = {
     ...top,
@@ -252,6 +258,10 @@ export function checkConfig(raw: unknown): Config {
     },
     voice: rawVoice && { ...rawVoice, id: field(rawVoice, "id", "voice.id", isString, "text", undefined) },
     leadModel: field(top, "leadModel", "leadModel", isString, "a model id", "claude-opus-5-6"),
+    checker: {
+      maxDiffKb: field(rawChecker, "maxDiffKb", "checker.maxDiffKb", inRange(10, 2000), "a number from 10 to 2000", CHECKER_DEFAULTS.maxDiffKb),
+      timeoutSeconds: field(rawChecker, "timeoutSeconds", "checker.timeoutSeconds", inRange(30, 900), "a number from 30 to 900", CHECKER_DEFAULTS.timeoutSeconds),
+    },
     publicHost: typeof publicHost === "string" ? publicHost.toLowerCase() : null,
   };
   if (problems.length) throw new Error(`${path.join(configDir, "config.json")}: ${problems.join("; ")}`);

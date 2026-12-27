@@ -3,7 +3,7 @@
 // only start after the owner's OK is enforced here and in approvePlan, not in
 // the prompt: no tool starts a first run.
 
-import { stepsLine } from "../../public/workflow-rules.js";
+import { namedSteps, stepsLine } from "../../public/workflow-rules.js";
 import { errorText, isRecord, isScope, SCOPES } from "../lib/guards.mts";
 import type { WorkflowStore } from "../workflows.mts";
 import type { Chat, ChatAction, ChatKind, IssueSummary, Plan, RunnerList, RunRecord } from "../types.mts";
@@ -141,7 +141,15 @@ function checkArgs(tool: Tool, args: unknown): ToolArgs {
   return out;
 }
 
+// What the independent check said is for the owner alone. A lead can pass
+// words on to the agents (request_changes, note_to_agents), so its view of a
+// run names the step and nothing of the result: no verdict, no finding, no
+// reason, and a held push only as "waiting for the owner".
+const OWNER_ONLY = "Shown to the owner only.";
+const isCheckPhase = (run: RunRecord, key: string): boolean => namedSteps(run.workflow?.steps ?? []).some((s) => s.kind === "check" && s.key === key);
+
 export function runSummary(run: RunRecord) {
+  const heldByCheck = Boolean(run.prError?.check) || run.prError?.code === "check_held";
   return {
     id: run.id,
     title: run.title,
@@ -151,8 +159,12 @@ export function runSummary(run: RunRecord) {
     round: run.round,
     error: run.error,
     pr: run.prUrl,
-    pr_problem: run.prError?.message ?? null,
-    steps: (run.phases ?? []).map((p) => ({ step: p.label, status: p.status, summary: p.summary })),
+    pr_problem: heldByCheck ? "The pull request waits for the owner, who has to read the change first." : (run.prError?.message ?? null),
+    steps: (run.phases ?? []).map((p) => {
+      if (isCheckPhase(run, p.key)) return { step: p.label, status: p.status === "failed" ? "done" : p.status, summary: p.status === "skipped" || p.status === "pending" ? null : OWNER_ONLY };
+      if (p.key === "pr" && heldByCheck) return { step: p.label, status: "pending", summary: "Waiting for the owner" };
+      return { step: p.label, status: p.status, summary: p.summary };
+    }),
     checks: run.rounds?.at(-1)?.checks ?? [],
     commits: (run.commits ?? []).map((c) => c.subject),
     files_changed: (run.files ?? []).length,

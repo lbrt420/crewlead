@@ -86,6 +86,15 @@ export interface Config {
   voice: { id?: string } | null;
   leadModel: string;
   publicHost: string | null;
+  checker: CheckerConfig;
+}
+
+/** "checker": limits of the independent check (see docs/checker.md). */
+export interface CheckerConfig {
+  // How much diff one check may send to the other provider.
+  maxDiffKb: number;
+  // For the whole step, the retry included.
+  timeoutSeconds: number;
 }
 
 /** Dashboard settings in <dataDir>/settings.json. */
@@ -102,14 +111,17 @@ export interface Model {
   short: string;
 }
 
-export type StepKind = "plan" | "implement" | "review" | "walkthrough" | "report" | "custom";
+export type StepKind = "plan" | "implement" | "review" | "walkthrough" | "report" | "custom" | "check";
 
 export interface WorkflowStep {
   kind: StepKind;
+  // A Claude model id. For "check" it is the other provider's own model name.
   model: string;
   instructions: string;
   // Only an own step ("custom") carries its name.
   label?: string;
+  // Only "check": the id of the provider whose model reads the change.
+  provider?: string;
 }
 
 /** A step with the unique key, agent name and label a run knows it by. */
@@ -246,6 +258,49 @@ export interface PrProblem {
   files?: FlaggedFile[];
   // How many were flagged in all: `files` stops at a limit.
   filesTotal?: number;
+  // Why the independent check holds the push, when it does. For the owner only.
+  check?: string;
+}
+
+// ---------- the independent check ----------
+
+export type CheckSeverity = "high" | "medium" | "low";
+export type CheckKind = "malicious" | "removed" | "out_of_scope" | "incomplete" | "other";
+// "failed": the check itself did not finish (no key, provider error, timeout, unreadable answer).
+export type CheckStatus = "clean" | "concerns" | "unsure" | "failed";
+
+export interface CheckFinding {
+  severity: CheckSeverity;
+  kind: CheckKind;
+  // Always one of the run's changed files, or null.
+  file: string | null;
+  line: number | null;
+  what: string;
+  why: string;
+}
+
+/**
+ * What another provider's model said about one commit. Written by the run for
+ * the owner. It never goes into an agent prompt, the sandbox or a lead tool.
+ */
+export interface CheckResult {
+  provider: string;
+  providerName: string;
+  model: string;
+  // The commit it read. A result counts for this commit only.
+  sha: string | null;
+  status: CheckStatus;
+  // False when part of the change was not sent: then even "clean" holds the push.
+  complete: boolean;
+  // Why it did not finish, with status "failed".
+  error: string | null;
+  summary: string | null;
+  findings: CheckFinding[];
+  // What the model was not shown, in plain lines.
+  leftOut: string[];
+  tokens: { input: number; output: number } | null;
+  ms: number;
+  at: string;
 }
 
 /**
@@ -288,6 +343,8 @@ export interface RunRecord {
   // Why auto PR did not push: a stable code the dashboard can act on
   // ("sensitive_paths" shows "Push anyway"), plus the message.
   prError?: PrProblem | null;
+  // The independent check of this attempt, when its workflow has that step.
+  check?: CheckResult | null;
   // Dashboard path of the report page the reporter agent wrote.
   artifactUrl?: string | null;
   // The walkthrough video with voice over, next to the report.
@@ -322,6 +379,7 @@ export interface Run extends RunRecord {
   files: FileChange[];
   prUrl: string | null;
   prError: PrProblem | null;
+  check: CheckResult | null;
   artifactUrl: string | null;
   error: string | null;
   iteration: number;

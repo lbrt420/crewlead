@@ -186,12 +186,12 @@ test("without a base it can check, nothing is pushed, not even with push anyway"
   const { dir, repoRoot, run, pushed } = await finishedRun((repo) => writeFile(path.join(repo, "a.txt"), "two\n"));
   // A recorded base that is not a commit of the base branch.
   for (const baseSha of ["0".repeat(40), "origin/main", "", run.commits[0].sha]) {
-    await assert.rejects(pushAndOpenPr({ repoRoot, run: { ...run, baseSha }, allowSensitive: true }), (err) => err.code === "base_unverified", baseSha);
+    await assert.rejects(pushAndOpenPr({ repoRoot, run: { ...run, baseSha }, allowed: { sensitive: true } }), (err) => err.code === "base_unverified", baseSha);
   }
   // The remote cannot be reached: an old origin/main in the repo is not good enough.
   git(repoRoot, "remote", "set-url", "origin", path.join(dir, "gone.git"));
   for (const allowSensitive of [false, true]) {
-    await assert.rejects(pushAndOpenPr({ repoRoot, run, allowSensitive }), (err) => err.code === "base_unverified" && /nothing was pushed/i.test(err.message));
+    await assert.rejects(pushAndOpenPr({ repoRoot, run, allowed: { sensitive: allowSensitive } }), (err) => err.code === "base_unverified" && /nothing was pushed/i.test(err.message));
   }
   await assert.rejects(pushAndOpenPr({ repoRoot, run: { ...run, branch: "main" } }), (err) => err.code === "bad_branch");
   assert.deepEqual(pushed(), ["refs/heads/main"]);
@@ -231,7 +231,7 @@ test("a branch that moved after the run ended is not pushed", async () => {
   git(repoRoot, "checkout", "-q", "main");
   for (const allowSensitive of [false, true]) {
     await assert.rejects(
-      withFakeGh(() => pushAndOpenPr({ repoRoot, run: { ...run, headSha: ended }, allowSensitive })),
+      withFakeGh(() => pushAndOpenPr({ repoRoot, run: { ...run, headSha: ended }, allowed: { sensitive: allowSensitive } })),
       (err) => err.code === "branch_moved" && /nothing was pushed/i.test(err.message),
     );
   }

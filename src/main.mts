@@ -24,12 +24,16 @@ import * as sandcastle from "@ai-hero/sandcastle";
 import { docker } from "@ai-hero/sandcastle/sandboxes/docker";
 import { namedSteps } from "../public/workflow-rules.js";
 import { RunState, type PhaseKey, type Workflow } from "./run-state.mts";
-import { BUILD_ALLOW_DEFAULT, baseRef, branchFor, config, configText, dataDir, hostPath, issueIdRe, sandboxEnv, toolDir } from "./config.mts";
+import { BUILD_ALLOW_DEFAULT, baseRef, branchFor, config, configDir, configText, dataDir, hostPath, issueIdRe, sandboxEnv, toolDir } from "./config.mts";
 import { runFlow } from "./flow.mts";
 import { findModel } from "./models.mts";
 import { scopeOf, wasBuilt } from "./pipeline.mts";
 import { WorkflowStore } from "./workflows.mts";
-import { PrError, pushAndOpenPr } from "./pr.mts";
+import { heldBack, isSensitivePath, PrError, pushAndOpenPr } from "./pr.mts";
+import { CHECK_HELD_MESSAGE, holdReason } from "./checker/hold.mts";
+import { readChanges } from "./checker/input.mts";
+import { CheckerKeys, KEYS_FILE } from "./checker/keys.mts";
+import { runCheck } from "./checker/run.mts";
 import { readSettings } from "./settings.mts";
 import { EventLog, Notes, notesBlock } from "./lib/events.mts";
 import { serviceNames, startServices, stopServicesSync, type RunServices } from "./lib/services.mts";
@@ -449,6 +453,47 @@ async function publishVideos() {
   }
 }
 
+// The independent check: another provider's model reads the commit the run
+// ended on. It runs here, on this computer, as plain requests. Nothing of what
+// it says is passed to an agent: not into a prompt, not into the sandbox. The
+// result goes to the run file, which only the dashboard reads. Returns why the
+// push is held, or null.
+async function independentCheck(step: Step, headSha: string | null): Promise<string | null> {
+  await state.start(step.key);
+  void events.add({ type: "phase", phase: step.key, round: state.run.round, status: "running" });
+  if (!state.run.commits.length || !headSha) {
+    await finishPhase(step.key, "skipped", "No commits to check");
+    return null;
+  }
+  const clock = limits.step(step.label);
+  const result = await runCheck({
+    step,
+    system: await readFile(prompt("check"), "utf8"),
+    issueId: issueId!,
+    title,
+    issue: issue!,
+    plan: state.run.plan,
+    summaries: state.run.phases.filter((p) => p.agent && p.summary).map((p) => ({ step: p.label, text: p.summary ?? "" })),
+    baseSha: state.run.baseSha,
+    headSha,
+    maxDiffBytes: config.checker.maxDiffKb * 1000,
+    totalMs: config.checker.timeoutSeconds * 1000,
+    signal: clock.signal,
+    isSensitive: isSensitivePath,
+    resolve: (id) => new CheckerKeys(path.join(configDir, KEYS_FILE)).resolve(id),
+    readChanges: (base, tip) => readChanges(repoRoot, base, tip),
+  }).finally(clock.end);
+  // A passed limit ends the run; what the check said then no longer matters.
+  limits.check();
+  await state.set("check", result);
+  const held = holdReason(result);
+  // No summary on the step itself: a lead can read step summaries, and from
+  // there they could reach an agent. The dashboard shows the result from `check`.
+  await finishPhase(step.key, held ? "failed" : "done");
+  console.log(`Independent check by ${result.providerName} ${result.model}: finished in ${Math.round(result.ms / 1000)} s. The result is on the dashboard.`);
+  return held;
+}
+
 const allShas: string[] = (carry?.commits ?? []).map((c) => c.sha);
 const addCommits = async (r: { commits: { sha: string }[] }) => {
   // The run record reads commits from the owner's repo, so they go there first.
@@ -653,12 +698,17 @@ try {
       door.endAgentAccess();
       const tried = await door.last();
       await state.set("headSha", tried);
+      // After the last fetch: the commit it reads is the one a push sends.
+      const checkStep = stepOf("check");
+      const held = checkStep ? await independentCheck(checkStep, tried) : null;
+      if (held) await state.set("outcome", "needs_human");
       // A report problem must not fail a run whose code is already reviewed.
       const report = skip.includes("report") ? undefined : stepOf("report");
       if (!report) await publishVideos().catch((err) => console.log(`video not published: ${err}`));
       else try {
         // A step left out at first still runs when the walkthrough finds problems.
-        const leftOut = state.run.phases.filter((p) => p.status === "skipped").map((p) => p.label);
+        // Only steps of agents: the reporter is told nothing about the independent check.
+        const leftOut = state.run.phases.filter((p) => p.status === "skipped" && p.agent).map((p) => p.label);
         const written = await agentRun(report, {
           REPORT_DIR,
           IMPLEMENTER: findModel(stepOf("implement")?.model)?.label ?? "unknown",
@@ -693,9 +743,17 @@ try {
       // The PR is already open and seen by the owner; review fixes ship when
       // nothing failed, even with steps left for a human (no web walk yet).
       const goAhead = ship ? shippable : state.run.outcome === "ready";
-      if (auto && goAhead) {
+      if (held) {
+        // Held like a change to CI files: no push by itself, with or without
+        // Auto PR, and the Pull request step shows why with "Push anyway".
+        // Asked the same way a push would, so files held back show next to it.
+        const problem = await heldBack({ repoRoot, run: state.run }).catch(() => null);
+        await state.set("prError", { ...(problem ?? { code: "check_held", message: CHECK_HELD_MESSAGE }), check: problem?.check ?? held });
+        await finishPhase("pr", "failed", CHECK_HELD_MESSAGE);
+      } else if (auto && goAhead) {
         await state.start("pr");
         try {
+          // Nothing is waved through here: a held push waits for the owner.
           const { url: prUrl, sha } = await pushAndOpenPr({ repoRoot, run: state.run });
           await state.set("prUrl", prUrl);
           await finishPhase("pr", "done", ship ? "Fixes pushed, merge waits on the review bot and CI" : "Opened automatically");

@@ -93,7 +93,8 @@ export interface FlowOptions {
  */
 export async function runFlow({ steps, fixRounds, continuing = false, builtBefore = false, skip = [], open = { unreviewed: false, attention: [] }, act }: FlowOptions): Promise<{ blocked: string | null; ready: boolean; shippable: boolean }> {
   const skips = (step: NamedStep) => skip.includes(step.key);
-  const work = steps.filter((s) => s.kind !== "report");
+  // The report and the independent check run after the branch's last fetch, in the run script.
+  const work = steps.filter((s) => s.kind !== "report" && s.kind !== "check");
   const first = work.findIndex(isKind("implement"));
   const walkAt = work.findIndex(isKind("walkthrough"));
   const end = walkAt < 0 ? work.length : walkAt + 1;

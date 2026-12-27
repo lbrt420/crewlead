@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { workflowProblem } from "../public/workflow-rules.js";
+import { PROVIDER_IDS } from "./checker/providers.mts";
 import { MODEL_IDS } from "./models.mts";
 import { errorCode, isRecord, isWorkflow, isWorkflowFile } from "./lib/guards.mts";
 import type { StepKind, Workflow, WorkflowFile, WorkflowStep } from "./types.mts";
@@ -35,7 +36,10 @@ export class WorkflowError extends Error {
 export class WorkflowStore {
   file: string;
   queue: Promise<unknown>;
-  constructor(dir: string) {
+  // Why a workflow cannot use this checker provider yet (no key saved), or null.
+  providerProblem: (id: string) => Promise<string | null>;
+  constructor(dir: string, { providerProblem = async () => null }: { providerProblem?: (id: string) => Promise<string | null> } = {}) {
+    this.providerProblem = providerProblem;
     this.file = path.join(dir, "workflows.json");
     // One change at a time: two quick saves must not drop one another.
     this.queue = Promise.resolve();
@@ -80,7 +84,7 @@ export class WorkflowStore {
   }
 
   /** `raw` is a request body: nothing in it is trusted until workflowProblem passed it. */
-  save(raw: unknown): Promise<Workflow> {
+  async save(raw: unknown): Promise<Workflow> {
     const input = isRecord(raw) ? raw : {};
     const id = typeof input.id === "string" ? input.id : null;
     const draft = {
@@ -94,19 +98,24 @@ export class WorkflowStore {
             const s = isRecord(step) ? step : {};
             return {
               kind: s.kind,
-              model: s.model,
+              model: s.kind === "check" && typeof s.model === "string" ? s.model.trim() : s.model,
               instructions: typeof s.instructions === "string" ? s.instructions.trim() : "",
               ...(s.kind === "custom" ? { label: typeof s.label === "string" ? s.label.trim() : "" } : {}),
+              ...(s.kind === "check" ? { provider: s.provider } : {}),
             };
           })
         : null,
     };
-    const problem = workflowProblem(draft, MODEL_IDS);
+    const problem = workflowProblem(draft, MODEL_IDS, PROVIDER_IDS);
     if (problem) throw new WorkflowError(400, "bad_workflow", problem);
     // A new workflow gets its id below. workflowProblem passed the rest, and
     // this check says so to the compiler without taking its word for it.
     const w = { ...draft, id: id ?? "" };
     if (!isWorkflow(w)) throw new WorkflowError(400, "bad_workflow", "Unknown step.");
+    // A check that cannot reach its provider holds every push of every run: better said now.
+    const provider = w.steps.find((s) => s.kind === "check")?.provider;
+    const missing = typeof provider === "string" ? await this.providerProblem(provider) : null;
+    if (missing) throw new WorkflowError(409, "checker_not_ready", missing);
     return this.change((data) => {
       if (data.workflows.some((o) => o.id !== id && o.name.toLowerCase() === w.name.toLowerCase())) {
         throw new WorkflowError(409, "name_taken", `There is already a workflow called ${w.name}.`);

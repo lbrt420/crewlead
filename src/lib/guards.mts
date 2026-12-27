@@ -3,7 +3,7 @@
 // Claude printed. Each returns the value typed, or says it is not that.
 
 import type {
-  Attempt, Chat, ChatAction, ChatMessage, Check, Commit, Feedback, FileChange, FlaggedFile, IssueSummary, MergeState, OpenWork, Plan, PrProblem, Runner, RunRecord,
+  Attempt, Chat, ChatAction, ChatMessage, Check, CheckFinding, CheckResult, Commit, Feedback, FileChange, FlaggedFile, IssueSummary, MergeState, OpenWork, Plan, PrProblem, Runner, RunRecord,
   Ship, StoredPhase, Tokens, WalkRound, Workflow, WorkflowFile, WorkflowStep,
 } from "../types.mts";
 
@@ -48,10 +48,10 @@ export const failureText = (err: unknown): string => String((isRecord(err) && (e
 
 // ---------- workflows ----------
 
-export const STEP_KINDS = ["plan", "implement", "review", "walkthrough", "report", "custom"] as const;
+export const STEP_KINDS = ["plan", "implement", "review", "walkthrough", "report", "custom", "check"] as const;
 const isStepKind = oneOf(STEP_KINDS);
 
-const isWorkflowStep = (v: unknown): v is WorkflowStep => isRecord(v) && isStepKind(v.kind) && isString(v.model) && isString(v.instructions) && opt(v.label, isString);
+const isWorkflowStep = (v: unknown): v is WorkflowStep => isRecord(v) && isStepKind(v.kind) && isString(v.model) && isString(v.instructions) && opt(v.label, isString) && opt(v.provider, isString);
 
 export const isWorkflow = (v: unknown): v is Workflow =>
   isRecord(v) && isString(v.id) && isString(v.name) && isNumber(v.fixRounds) && listOf(isWorkflowStep)(v.steps) && opt(v.rev, isNumber);
@@ -98,7 +98,30 @@ const isMergeState = (v: unknown): v is MergeState => isRecord(v) && isString(v.
 const isFlaggedFile = (v: unknown): v is FlaggedFile => isRecord(v) && isString(v.path) && optNull(v.reason, isString);
 // Exported for its test: run files from before the file list have neither of the last two.
 export const isPrProblem = (v: unknown): v is PrProblem =>
-  isRecord(v) && isString(v.code) && isString(v.message) && opt(v.files, listOf(isFlaggedFile)) && opt(v.filesTotal, isNumber);
+  isRecord(v) && isString(v.code) && isString(v.message) && opt(v.files, listOf(isFlaggedFile)) && opt(v.filesTotal, isNumber) && opt(v.check, isString);
+
+export const CHECK_SEVERITIES = ["high", "medium", "low"] as const;
+export const CHECK_KINDS = ["malicious", "removed", "out_of_scope", "incomplete", "other"] as const;
+export const CHECK_VERDICTS = ["clean", "concerns", "unsure"] as const;
+
+const isCheckFinding = (v: unknown): v is CheckFinding =>
+  isRecord(v) && oneOf(CHECK_SEVERITIES)(v.severity) && oneOf(CHECK_KINDS)(v.kind) && orNull(v.file, isString) && orNull(v.line, isNumber) && isString(v.what) && isString(v.why);
+
+export const isCheckResult = (v: unknown): v is CheckResult =>
+  isRecord(v) &&
+  isString(v.provider) &&
+  isString(v.providerName) &&
+  isString(v.model) &&
+  orNull(v.sha, isString) &&
+  oneOf([...CHECK_VERDICTS, "failed"])(v.status) &&
+  isBoolean(v.complete) &&
+  orNull(v.error, isString) &&
+  orNull(v.summary, isString) &&
+  listOf(isCheckFinding)(v.findings) &&
+  isStringList(v.leftOut) &&
+  orNull(v.tokens, (t): t is { input: number; output: number } => isRecord(t) && isNumber(t.input) && isNumber(t.output)) &&
+  isNumber(v.ms) &&
+  isString(v.at);
 
 /**
  * A run file's content. The run process writes these, but a file can be torn,
@@ -130,6 +153,7 @@ export const isRunRecord = (v: unknown): v is RunRecord =>
   opt(v.files, listOf(isFileChange)) &&
   optNull(v.prUrl, isString) &&
   optNull(v.prError, isPrProblem) &&
+  optNull(v.check, isCheckResult) &&
   optNull(v.artifactUrl, isString) &&
   optNull(v.videoUrl, isString) &&
   optNull(v.webVideoUrl, isString) &&

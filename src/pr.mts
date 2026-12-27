@@ -5,6 +5,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { branchRe, config } from "./config.mts";
+import { CHECK_HELD_MESSAGE, checkHold, checkIsStale } from "./checker/hold.mts";
 import { failureText } from "./lib/guards.mts";
 import { gitReason, isSha, safeGit } from "./lib/safe-git.mts";
 import type { FlaggedFile, PrProblem, RunRecord } from "./types.mts";
@@ -21,7 +22,9 @@ export class PrError extends Error {
   /** Only on "sensitive_paths": the files held back, at most FLAGGED_MAX of them. */
   files?: FlaggedFile[];
   filesTotal?: number;
-  constructor(status: number, code: string, message: string, files?: FlaggedFile[]) {
+  /** Why the independent check holds the push, when it does. */
+  check?: string;
+  constructor(status: number, code: string, message: string, files?: FlaggedFile[], check?: string) {
     super(message);
     this.status = status;
     this.code = code;
@@ -29,11 +32,12 @@ export class PrError extends Error {
       this.files = files.slice(0, FLAGGED_MAX);
       this.filesTotal = files.length;
     }
+    if (check) this.check = check;
   }
 
   /** What a run file and the dashboard keep of it. */
   problem(): PrProblem {
-    return { code: this.code, message: this.message, ...(this.files ? { files: this.files, filesTotal: this.filesTotal } : {}) };
+    return { code: this.code, message: this.message, ...(this.files ? { files: this.files, filesTotal: this.filesTotal } : {}), ...(this.check ? { check: this.check } : {}) };
   }
 }
 
@@ -169,6 +173,8 @@ export interface RawDiffEntry {
   oldMode: string;
   newMode: string;
   paths: string[];
+  // Of a rename or copy: how alike the two files are, in percent.
+  score?: number;
 }
 
 /**
@@ -179,7 +185,7 @@ export function parseRawDiff(raw: string): RawDiffEntry[] {
   const fields = raw.split("\0");
   const entries: RawDiffEntry[] = [];
   for (let i = 0; i < fields.length; i++) {
-    const meta = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])\d*$/.exec(fields[i]);
+    const meta = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])(\d*)$/.exec(fields[i]);
     if (!meta) {
       if (fields[i]) throw new Error(`unexpected diff output: ${fields[i].slice(0, 80)}`);
       continue;
@@ -187,7 +193,7 @@ export function parseRawDiff(raw: string): RawDiffEntry[] {
     const count = meta[3] === "R" || meta[3] === "C" ? 2 : 1;
     const paths = fields.slice(i + 1, i + 1 + count);
     if (paths.length !== count || paths.some((p) => !p)) throw new Error("diff output ended inside an entry");
-    entries.push({ status: meta[3], oldMode: meta[1], newMode: meta[2], paths });
+    entries.push({ status: meta[3], oldMode: meta[1], newMode: meta[2], paths, ...(meta[4] ? { score: Number(meta[4]) } : {}) });
     i += count;
   }
   return entries;
@@ -283,11 +289,45 @@ async function pinnedTip(repoRoot: string, run: RunRecord): Promise<string> {
   return tip;
 }
 
+/** What the owner already read and agreed to push all the same. */
+export interface Allowed {
+  sensitive?: boolean;
+  check?: boolean;
+}
+
+/**
+ * Everything that keeps commit `sha` from being pushed without the owner's
+ * second yes: files that run in CI and builds, and what the independent check
+ * said. One error names both, so the dashboard shows them together.
+ */
+async function heldFor(repoRoot: string, run: RunRecord, sha: string, allowed: Allowed): Promise<PrError | null> {
+  // Fails closed: without a checked base and a readable diff, nothing goes out,
+  // not even with "push anyway".
+  const { names: risky, files } = await sensitivePaths(repoRoot, run, sha);
+  // "Push anyway" is about the commit the check read. For any other commit there is nothing to wave through.
+  if (checkIsStale(run, sha)) throw new PrError(409, "check_stale", `${checkHold(run, sha)} Nothing was pushed: start a new attempt so the check reads this commit.`);
+  const heldFiles = risky.length > 0 && !allowed.sensitive;
+  const check = allowed.check ? null : checkHold(run, sha);
+  if (!heldFiles && !check) return null;
+  const message = heldFiles
+    ? `The branch changes files that run in CI, in builds or steer later agents: ${risky.slice(0, 8).join(", ")}${risky.length > 8 ? " and more" : ""}. Read the diff first.`
+    : CHECK_HELD_MESSAGE;
+  return new PrError(409, heldFiles ? "sensitive_paths" : "check_held", message, heldFiles ? files : undefined, check ?? undefined);
+}
+
+/**
+ * What would hold this run's push right now, for the end of a run: the same
+ * answer the first click on "Push and open PR" would get. Null: nothing.
+ */
+export async function heldBack({ repoRoot, run }: { repoRoot: string; run: RunRecord }): Promise<PrProblem | null> {
+  return (await heldFor(repoRoot, run, await pinnedTip(repoRoot, run), {}))?.problem() ?? null;
+}
+
 /**
  * Returns the PR url and the commit that was pushed. Throws PrError with a
  * message fit for the dashboard.
  */
-export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }: { repoRoot: string; run: RunRecord; allowSensitive?: boolean }): Promise<{ url: string; sha: string }> {
+export async function pushAndOpenPr({ repoRoot, run, allowed = {} }: { repoRoot: string; run: RunRecord; allowed?: Allowed }): Promise<{ url: string; sha: string }> {
   if (run.status !== "done") throw new PrError(409, "not_done", "Only finished runs can open a PR");
   if (run.prUrl) throw new PrError(409, "pr_exists", "This run already has a PR");
   if (!run.commits?.length) throw new PrError(409, "no_commits", "The run made no commits");
@@ -295,18 +335,8 @@ export async function pushAndOpenPr({ repoRoot, run, allowSensitive = false }: {
   if (typeof branch !== "string" || !branchRe.test(branch)) throw new PrError(400, "bad_branch", "Unexpected branch name");
 
   const sha = await pinnedTip(repoRoot, run);
-
-  // Fails closed: without a checked base and a readable diff, nothing goes out,
-  // not even with "push anyway".
-  const { names: risky, files } = await sensitivePaths(repoRoot, run, sha);
-  if (risky.length && !allowSensitive) {
-    throw new PrError(
-      409,
-      "sensitive_paths",
-      `The branch changes files that run in CI, in builds or steer later agents: ${risky.slice(0, 8).join(", ")}${risky.length > 8 ? " and more" : ""}. Read the diff first.`,
-      files,
-    );
-  }
+  const held = await heldFor(repoRoot, run, sha, allowed);
+  if (held) throw held;
 
   // A plain push only: never force. If the remote branch moved, a human decides.
   // The commit id, not the branch name: exactly what was checked goes out.
