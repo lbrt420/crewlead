@@ -89,6 +89,7 @@ Coding agents run commands. An agent that reads a poisoned issue, web page or pa
 - Runs that use the browser or the phone keep an address of your computer on their network, for the test tools. Services on your computer that listen on all addresses can be reached from such a run. Bind them to 127.0.0.1 or add a firewall rule.
 - The disk limit is a watcher that stops the run, not a hard quota.
 - The Android emulator part is experimental. Code an agent wrote runs inside the emulator, and the emulator can reach your computer's local services.
+- The independent check is another model reading text that an agent wrote. It can be fooled and it can be wrong. It lowers the risk, it does not replace your own look at the diff.
 - Read the report and the diff before you merge.
 
 Found a hole? See [Reporting a security problem](#reporting-a-security-problem).
@@ -209,6 +210,12 @@ Open **Pipeline**, then **Edit workflows**. A workflow is a list of steps, each 
 Add, remove and reorder steps, or write your own ("Update the help pages"). Setup always runs first and the pull request comes last. When the walkthrough finds a problem, the work goes back to Implement as often as you allow. Without a passing walkthrough a pull request is never opened by itself.
 
 A run keeps the workflow it started with, so editing one never changes a run. They are stored in `workflows.json` in the data folder.
+
+## A second opinion from another model (optional)
+
+Add the step "Independent check" to a workflow and a model from another provider (OpenAI, DeepSeek, Zhipu GLM, Gemini, Mistral, Kimi, OpenRouter, or your own server) reads each finished change before it is pushed. It looks for anything rogue, removed or skipped, with the issue as its yardstick. When it finds something, or cannot finish, the push is held and you see the findings on the Pull request step.
+
+Keys go in Settings, under "Checker models". A run with this step sends its diff and its issue text to the provider you pick. See [docs/checker.md](docs/checker.md) for what is sent, where keys live and what this step cannot do.
 
 ## The agent phone (experimental)
 
