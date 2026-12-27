@@ -16,6 +16,7 @@
     "image": "docker build --build-arg AGENT_UID=$(id -u) --build-arg AGENT_GID=$(id -g) -t crewlead:local .",
     "image:app-build": "docker build -t crewlead-app-build:local docker/app-build",
     "image:sandbox-flutter": "docker build -t crewlead-sandbox-flutter:local docker/sandbox-flutter",
+    "phone:prepare": "node src/phone-prepare.mts",
     "typecheck": "tsc --noEmit",
     "test": "CREWLEAD_DEMO=1 node --test test/*.test.mjs"
   },
