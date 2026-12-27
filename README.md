@@ -148,6 +148,8 @@ The demo prints a pairing link. Open it, and you are in.
    npm run image
    ```
 
+   It has Node. For a Flutter project, or any other toolchain, see [Give the sandbox your toolchain](#give-the-sandbox-your-toolchain-optional).
+
 5. **Start it.**
 
    ```sh
@@ -168,6 +170,16 @@ Put these next to `config.json`:
 - `lead.md`: how the lead should write to you.
 
 The lead and the agents also read your `~/.claude/CLAUDE.md` and the project's `CLAUDE.md` or `AGENTS.md`. A chat keeps the rules it started with, so open a new one after you change them.
+
+### Give the sandbox your toolchain (optional)
+
+Agents can only run what is in the sandbox image, and the standard image has Node only. For a Flutter project:
+
+```sh
+npm run image:sandbox-flutter
+```
+
+Then set `"image": "crewlead-sandbox-flutter:local"` and `"install": ["flutter pub get"]` under `sandbox` in `config.json` (see `example/config.flutter.json`). The implement and review steps can now run `flutter analyze` and `flutter test` themselves. It adds no emulator and no app build. Any other toolchain works the same way, with a Dockerfile of your own: [docs/toolchains.md](docs/toolchains.md).
 
 ### Let the sandbox reach more hosts (optional)
 
