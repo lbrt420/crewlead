@@ -3074,6 +3074,25 @@ html:has(.sheet[open]) {
   color: #f3a49b;
 }
 
+/* The line for the agent phone: a long sentence, so it may wrap. */
+.feed-phone {
+  align-items: flex-start;
+  overflow-wrap: anywhere;
+}
+
+.feed-phone .icon {
+  flex: none;
+  margin-top: 2px;
+}
+
+.feed-status[data-status="ready"] {
+  color: #4fd3a3;
+}
+
+.feed-status[data-status="none"] {
+  color: #e9a23b;
+}
+
 .tool-row {
   display: flex;
   align-items: baseline;

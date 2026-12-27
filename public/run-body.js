@@ -8,6 +8,7 @@ import {
   h,
   icon,
   parseTime,
+  phoneWaitText,
   plural,
   renderInto,
   settingsLinkParts,
@@ -643,10 +644,20 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
     return usesPhone(run) ? "ended" : "nophone";
   }
 
+  // In line for the phone there is no screen yet: say who has it and how
+  // many runs go first, in place of a promise that the picture is coming.
+  function phoneLineText() {
+    const waiting = phoneWaitText(run);
+    if (!waiting) return null;
+    const more = run.phoneWait.ahead - 1;
+    return more > 0 ? `${waiting}. ${more} more ${more === 1 ? "run" : "runs"} ahead.` : waiting;
+  }
+
   function renderLive() {
     const panel = dom.panels.live;
     const mode = liveMode();
-    renderInto(panel, JSON.stringify([run?.id, mode, run?.videoUrl, run?.webVideoUrl]), () => {
+    const inLine = mode === "live" ? phoneLineText() : null;
+    renderInto(panel, JSON.stringify([run?.id, mode, run?.videoUrl, run?.webVideoUrl, inLine]), () => {
       liveImg = null;
       liveStamp = null;
       if (mode === "video") {
@@ -666,7 +677,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
       }
       if (mode === "live") {
         liveImg = h("img", { class: "live-screen", alt: `What the agent sees for ${run.id}`, hidden: true });
-        liveStamp = h("p", { class: "live-stamp", "aria-live": "off" }, "Waiting for the agent's screen");
+        liveStamp = h("p", { class: "live-stamp", "aria-live": "off" }, inLine ?? "Waiting for the agent's screen");
         return h("div", { class: "live-wrap" }, h("div", { class: "live-phone" }, liveImg), liveStamp);
       }
       if (mode === "nophone") {
@@ -710,7 +721,8 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
       const res = await fetch(`/api/runs/${encodeURIComponent(run.id)}/live.png`, { cache: "no-store" });
       if (img !== liveImg) return;
       if (!res.ok) {
-        stamp.textContent = "Waiting for the agent's screen. It starts when the walkthrough builds the app or opens the browser.";
+        stamp.textContent =
+          phoneLineText() ?? "Waiting for the agent's screen. It starts when the walkthrough builds the app or opens the browser.";
         return;
       }
       const at = Date.parse(res.headers.get("x-frame-at") ?? "");
@@ -1127,6 +1139,14 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
         const group = groupFor(phase ?? "walkthrough", round, event.at);
         const result = CHECK_LABEL[event.result] ? event.result : "human";
         group.list.append(checkRow({ step: event.step, result, evidence: text(event.evidence) }));
+        return true;
+      }
+      case "phone": {
+        // The host's word on the line for the agent phone, not the agent's.
+        if (!text(event.text)) return false;
+        const group = groupFor(phase ?? "walkthrough", round, event.at);
+        const tone = ["waiting", "ready", "none"].includes(event.status) ? event.status : "waiting";
+        group.list.append(h("li", { class: "feed-status feed-phone", dataset: { status: tone }, title: formatClock(event.at) }, icon("walker"), event.text));
         return true;
       }
       case "note":

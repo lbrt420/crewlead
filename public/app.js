@@ -26,6 +26,7 @@ import {
   paintTime,
   parseTime,
   formatDuration,
+  phoneWaitText,
   plural,
   renderInto,
   safeUrl,
@@ -320,7 +321,20 @@ function normalizeRun(raw) {
         : null,
     // What another provider's model said about this attempt's commit.
     check: normalizeCheck(raw.check),
+    phoneWait: normalizePhoneWait(raw),
   };
+}
+
+// Only a running run stands in line: a stale value must not outlive the run.
+function normalizePhoneWait(raw) {
+  const wait = raw.phoneWait;
+  if (raw.status !== "running" || !wait || typeof wait !== "object") return null;
+  return { holder: text(wait.holder), ahead: count(wait.ahead) ?? 0, since: text(wait.since) };
+}
+
+// The step that stands in line for the agent phone, if this is it.
+function waitsForPhone(run, phase) {
+  return Boolean(run.phoneWait) && phase?.key === "walkthrough" && phase.status === "running";
 }
 
 function selectedRun() {
@@ -365,6 +379,7 @@ function describeRun(run) {
     case "queued":
       return "Waiting for a sandbox";
     case "running":
+      if (waitsForPhone(run, phase)) return phoneWaitText(run);
       return firstLine(phase?.summary) ?? (phase ? `${phase.label} in progress` : "Starting");
     case "done":
       if (run.prUrl) return "Pull request opened";
@@ -647,7 +662,9 @@ function phaseTiming(phase) {
   return null;
 }
 
-function stepGlyph(status) {
+function stepGlyph(status, waiting) {
+  // A spinner would say the agent works; in line for the phone it does not.
+  if (waiting) return icon("clock");
   if (status === "done") return icon("check");
   if (status === "failed") return icon("cross");
   if (status === "skipped") return icon("minus");
@@ -910,6 +927,7 @@ function stepSummary(run, phase) {
   }
   // The run keeps the result apart from the step, so no agent can read it there.
   if (phase.key === "check" && run.check && phase.status !== "running" && phase.status !== "pending") return checkLine(run.check);
+  if (waitsForPhone(run, phase)) return phoneWaitText(run);
   if (phase.key === "walkthrough" && !phase.summary) {
     const verdict = walkthroughVerdict(run, phase);
     if (verdict) return verdict;
@@ -977,8 +995,8 @@ function renderStep(run, phase, activeLogKey) {
       // The step card of this phase is a plain div, so a link may sit in it.
       phase.key === "pr" && phase.status === "done" && pullUrl(run) ? pullLink(pullUrl(run), "step-pr-link", "Open on GitHub") : null,
       phaseTiming(phase),
-      h("span", { class: "step-glyph" }, stepGlyph(phase.status)),
-      h("span", { class: "sr-only" }, PHASE_STATUS_LABEL[phase.status]),
+      h("span", { class: "step-glyph" }, stepGlyph(phase.status, waitsForPhone(run, phase))),
+      h("span", { class: "sr-only" }, waitsForPhone(run, phase) ? "Waiting for the phone" : PHASE_STATUS_LABEL[phase.status]),
     ),
   ];
 
@@ -1413,7 +1431,7 @@ function crewBox(run) {
               iconName: phase.agent,
               tone: phase.status,
               heading: [h("span", { class: "row-title" }, titleCase(phase.agent)), modelBadge(phase.model)],
-              sub: phase.status === "running" ? "Working now" : (firstLine(phase.summary) ?? PHASE_STATUS_LABEL[phase.status]),
+              sub: waitsForPhone(run, phase) ? phoneWaitText(run) : phase.status === "running" ? "Working now" : (firstLine(phase.summary) ?? PHASE_STATUS_LABEL[phase.status]),
               time: phase.status === "running" ? timeLabel("elapsed", phase.startedAt, "row-time") : timeLabel("relative", phase.finishedAt ?? phase.startedAt, "row-time"),
               status: phase.status,
               statusLabel: PHASE_STATUS_LABEL[phase.status],

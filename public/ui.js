@@ -197,6 +197,14 @@ export function paintTime(el, now) {
   if (el.textContent !== label) el.textContent = label;
 }
 
+// One wording for a run whose walkthrough waits in line for the agent phone,
+// so the steps, the lists, the chat strip and the Live tab never disagree.
+export function phoneWaitText(run) {
+  const wait = run?.phoneWait;
+  if (!wait) return null;
+  return wait.holder ? `Waiting for the phone (in use by ${wait.holder})` : "Waiting for the phone";
+}
+
 export function titleCase(word) {
   return word ? word.charAt(0).toUpperCase() + word.slice(1) : "";
 }

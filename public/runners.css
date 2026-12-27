@@ -63,6 +63,77 @@ a.runner-port:focus-visible {
   outline-offset: 2px;
 }
 
+/* The shared agent phone, above the runners. Built from the row parts. */
+.agent-phone {
+  margin-bottom: var(--space-4);
+  border: 1px solid var(--rail-border);
+  border-radius: var(--radius-m);
+  background: rgba(13, 46, 42, 0.42);
+}
+
+.agent-phone-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  padding: 11px var(--space-3);
+}
+
+/* A basis, so a narrow screen wraps the state below instead of crushing the name. */
+.agent-phone-head .row-text {
+  flex-basis: 160px;
+}
+
+.agent-phone-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: 10px var(--space-3) var(--space-3);
+  border-top: 1px solid var(--rail-border);
+  font-size: 13.5px;
+}
+
+.agent-phone-line {
+  color: var(--rail-strong);
+  overflow-wrap: anywhere;
+}
+
+.agent-phone-quiet {
+  color: var(--rail-heading);
+}
+
+.agent-phone-problems {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  color: #f3a49b;
+  overflow-wrap: anywhere;
+}
+
+.agent-phone-unsafe {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 10px 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--amber) 50%, transparent);
+  border-radius: var(--radius-m);
+  background: color-mix(in srgb, var(--amber) 11%, transparent);
+  color: #e9a23b;
+  font-weight: 600;
+}
+
+.agent-phone-unsafe .icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+}
+
+.agent-phone-after {
+  padding: 0 var(--space-1);
+}
+
 /* Six places do not fit side by side on a phone, so the label goes below. */
 @media (max-width: 720px) {
   .sidebar .nav-item {

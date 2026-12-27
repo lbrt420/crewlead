@@ -3,7 +3,7 @@
 
 import { renderMarkdown } from "./run-body.js";
 import { isWalked, library, NOT_WALKED, sentTo, stepsLine, workflowSelect } from "./workflows.js";
-import { h, icon, idChip, renderInto, safeUrl, settingsLinkParts, statusDot, text, timeLabel } from "./ui.js";
+import { h, icon, idChip, phoneWaitText, renderInto, safeUrl, settingsLinkParts, statusDot, text, timeLabel } from "./ui.js";
 
 const LIST_POLL_MS = 5_000;
 const THREAD_POLL_MS = 1_500;
@@ -172,10 +172,11 @@ export function setupChat({ getRun, openRun, announce }) {
     // Beside a run its steps are already on screen.
     dom.strip.hidden = !run || besideRun !== null;
     if (dom.strip.hidden) return;
-    renderInto(dom.strip, JSON.stringify([run.id, run.status, run.outcome, run.iteration, run.phases.map((p) => [p.key, p.status])]), () => {
+    renderInto(dom.strip, JSON.stringify([run.id, run.status, run.outcome, run.iteration, run.phases.map((p) => [p.key, p.status]), run.phoneWait?.holder]), () => {
       const now = run.phases.find((p) => p.status === "running") ?? run.phases.find((p) => p.status === "failed");
+      const inLine = now?.key === "walkthrough" && now.status === "running" ? phoneWaitText(run) : null;
       const word =
-        run.status === "running" ? (now?.label ?? "Starting")
+        run.status === "running" ? (inLine ?? now?.label ?? "Starting")
         : run.status === "done" ? (run.outcome === "ready" ? "Ready for you" : "Needs your look")
         : { queued: "Queued", failed: "Failed", blocked: "Has a question", stopped: "Stopped" }[run.status];
       return h(

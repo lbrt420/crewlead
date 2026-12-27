@@ -1,5 +1,5 @@
 // The Runners view: what is running on the computer right now.
-import { h, icon, renderInto, timeLabel } from "/ui.js";
+import { h, icon, renderInto, statusPill, timeLabel } from "/ui.js";
 
 const POLL_TIMEOUT_MS = 6000;
 const ICON = { server: "terminal", script: "implementer", app: "walker", emulator: "walker" };
@@ -52,6 +52,43 @@ export function setupRunners({ emptyState, skeletonRows, unreachable }) {
     );
   }
 
+  // The one shared agent phone: who has it, who is next, and whether a run
+  // can get it at all. Not ready wins: a run that asks is refused anyway.
+  function phoneBlock(phone) {
+    const problems = Array.isArray(phone.problems) ? phone.problems.filter((p) => typeof p === "string" && p.trim()) : [];
+    const waiting = Array.isArray(phone.waiting) ? phone.waiting.map((w) => w?.runId).filter(Boolean) : [];
+    const holder = phone.holder?.runId ? phone.holder : null;
+    const mode = !phone.ready ? "failed" : holder ? "running" : "done";
+    const label = !phone.ready ? "Not ready" : holder ? `In use by ${holder.runId}` : "Free";
+    const since = mode === "running" ? timeLabel("elapsed", holder.since) : null;
+    const device = typeof phone.avd === "string" ? phone.avd.replaceAll("_", " ").trim() : "";
+    return h(
+      "section",
+      { class: "agent-phone", "aria-label": "Agent phone" },
+      h(
+        "div",
+        { class: "agent-phone-head" },
+        h("span", { class: "row-icon", dataset: { status: mode } }, icon("walker")),
+        h(
+          "span",
+          { class: "row-text" },
+          h("span", { class: "row-title" }, "Agent phone"),
+          device ? h("span", { class: "row-sub", title: device }, device) : null,
+        ),
+        h("span", { class: "row-side" }, statusPill(mode, label), since ? h("span", { class: "row-time" }, "For ", since) : null),
+      ),
+      h(
+        "div",
+        { class: "agent-phone-body" },
+        mode === "failed" ? h("ul", { class: "agent-phone-problems" }, problems.length ? problems.map((p) => h("li", null, p)) : h("li", null, "The phone is not set up yet.")) : null,
+        mode === "running" && waiting.length ? h("p", { class: "agent-phone-line" }, "Next in line: ", waiting.join(", ")) : null,
+        phone.isolated
+          ? h("p", { class: "agent-phone-line agent-phone-quiet" }, "Own network: the app reaches only its run's backend")
+          : h("p", { class: "agent-phone-unsafe" }, icon("alert"), "Unsafe mode: the phone shares this computer's network"),
+      ),
+    );
+  }
+
   function render() {
     count.textContent = data?.supported ? String(data.runners.length) : "";
     renderInto(list, JSON.stringify([data, problem]), () => {
@@ -61,10 +98,13 @@ export function setupRunners({ emptyState, skeletonRows, unreachable }) {
       if (problem && !data) return unreachable();
       if (!data) return skeletonRows(4, "skeleton-row");
       if (!data.supported) return emptyState({ iconName: "terminal", title: "Linux only for now", body: "This page can't read running programs on this system yet." });
+      const phone = data.phone && typeof data.phone === "object" ? phoneBlock(data.phone) : null;
       if (!data.runners.length) {
+        // The full height empty state would push the phone out of sight.
+        if (phone) return [phone, h("p", { class: "muted-note agent-phone-after" }, "Nothing else is running. Start a dev server, a watcher or an emulator and it shows up here.")];
         return emptyState({ iconName: "terminal", title: "Nothing is running", body: "Start a dev server, a watcher or an emulator and it shows up here." });
       }
-      return h("ul", { class: "rows" }, data.runners.map(row));
+      return [phone, h("ul", { class: "rows" }, data.runners.map(row))];
     });
   }
 
