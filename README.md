@@ -22,6 +22,7 @@ Built on [Sandcastle](https://github.com/mattpocock/sandcastle) by Matt Pocock, 
 - **A pipeline you can shape.** Plan, implement, review, walkthrough, report. Edit the steps, the model for each step and the instructions.
 - **A real try out.** The walkthrough step starts your app in the sandbox and clicks through it in a browser. You get screenshots and a short video in the report.
 - **You decide what ships.** Nothing is pushed without a passing walkthrough, and changes to CI, build files, lockfiles or agent instructions always need a second yes from you.
+- **Mobile apps too.** A sandbox image with Flutter lets agents run `flutter analyze` and `flutter test`. One shared Android emulator, clean for every run and cut off from your computer, lets the walkthrough try the app (experimental).
 - **A dashboard for your phone.** See runs, read reports and answer the lead from anywhere on your own private network.
 
 ## Screenshots
@@ -179,7 +180,7 @@ Agents can only run what is in the sandbox image, and the standard image has Nod
 npm run image:sandbox-flutter
 ```
 
-Then set `"image": "crewlead-sandbox-flutter:local"` and `"install": ["flutter pub get"]` under `sandbox` in `config.json` (see `example/config.flutter.json`). The implement and review steps can now run `flutter analyze` and `flutter test` themselves. It adds no emulator and no app build. Any other toolchain works the same way, with a Dockerfile of your own: [docs/toolchains.md](docs/toolchains.md).
+Then set `"image": "crewlead-sandbox-flutter:local"` and `"install": ["flutter pub get"]` under `sandbox` in `config.json` (see `example/config.flutter.json`). The implement and review steps can now run `flutter analyze` and `flutter test` themselves. The image is pinned to one Flutter version. If your project uses another, pin yours as shown in the toolchains doc. It adds no emulator and no app build (for those see "The agent phone" below). Any other toolchain works the same way, with a Dockerfile of your own: [docs/toolchains.md](docs/toolchains.md).
 
 ### Let the sandbox reach more hosts (optional)
 
@@ -242,19 +243,32 @@ Off by default. With `phone` set in `config.json`, a walkthrough can try an Andr
 
 Setup, in short:
 
-1. `npm run image:app-build` once. Pin your Flutter version with `-- --build-arg FLUTTER_VERSION=<version>`, or name your own image in `phone.buildImage`.
+1. Build the image that builds your app, once. Use the same Flutter version as your project, and the Android platform and NDK that this Flutter version asks for. If one is missing, the build downloads it again every time.
+
+```sh
+docker build -t crewlead-app-build:3.44.2 \
+  --build-arg FLUTTER_VERSION=3.44.2 \
+  --build-arg ANDROID_PLATFORM=android-36 \
+  --build-arg ANDROID_BUILD_TOOLS=36.0.0 \
+  --build-arg ANDROID_EXTRA_PACKAGES="ndk;28.2.13676358" \
+  docker/app-build
+```
+
+   Then name it in `phone.buildImage`. Plain `npm run image:app-build` takes the newest stable Flutter and tags it `crewlead-app-build:local`.
 2. In `config.json`:
 
 ```json
 "phone": {
   "package": "com.example.app",
   "avd": "crewlead_phone",
+  "buildImage": "crewlead-app-build:3.44.2",
   "buildFiles": [{ "host": "~/keys/app/.env.dev", "path": ".env.dev" }]
 }
 ```
 
 3. `npm run phone:prepare -- --from <a virtual device you have>` once. It makes the phone and its clean snapshot. A phone without one is refused.
 
+- The app has no internet on the phone. Screens that need an outside service (maps, a hosted sign in, push) will not load in a walkthrough.
 - `buildFiles`: files the app needs to build that are not in git. The agent's code can read them, so give it test values only.
 - `buildCache`: `"issue"` (default) keeps downloaded packages in one Docker volume per issue, so a bad build can not spoil another issue. `"shared"` is faster and less separate. `"none"` downloads everything every time.
 - The build fetches packages through a gateway of its own, limited to the hosts in `phone.buildAllow`.
