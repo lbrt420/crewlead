@@ -5,6 +5,7 @@ import {
   count,
   formatClock,
   formatDuration,
+  formatRelative,
   h,
   icon,
   parseTime,
@@ -748,8 +749,11 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
         if (old.startsWith("blob:")) URL.revokeObjectURL(old);
       };
       next.src = url;
-      const age = Number.isFinite(at) ? Math.max(0, Math.round((Date.now() - at) / 1000)) : null;
-      stamp.textContent = age === null ? "" : age < 5 ? "Live" : `Last frame ${age} s ago`;
+      const age = Number.isFinite(at) ? Math.max(0, Date.now() - at) : null;
+      // A picture from before this attempt started is the last walk's, not news.
+      const old = age !== null && at < (parseTime(run?.startedAt) ?? 0);
+      stamp.textContent =
+        age === null ? "" : age < 5000 ? "Live" : old ? `Screen of an earlier attempt, ${formatRelative(at)}. A new one comes with this walkthrough.` : `Last frame ${formatRelative(at)}`;
     } catch {
       if (stamp === liveStamp) stamp.textContent = "No answer from the dashboard server";
     }
