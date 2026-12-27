@@ -538,7 +538,8 @@ async function holdPhoneForOwner() {
       // Read only: another attempt has a new start time, the PR is opened by the dashboard.
       const now = parseRunRecord(await readFile(path.join(dataDir, "runs", `${issueId}.json`), "utf8").catch(() => ""));
       // GitHub knows a merge by hand too. Asked once a minute; no answer changes nothing.
-      const n = prNumberOf(now?.prUrl);
+      // An attempt that pushed nothing has no PR of its own: the branch's last one counts.
+      const n = prNumberOf(now?.prUrl ?? [...(now?.history ?? [])].reverse().find((h) => h.prUrl)?.prUrl);
       if (n && Date.now() - asked >= 60_000) {
         asked = Date.now();
         pr = await pullState(n, repoRoot).then((p) => p.state, () => pr);

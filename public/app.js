@@ -295,6 +295,7 @@ function normalizeRun(raw) {
     reportFrameUrl: safeUrl(raw.reportFrameUrl),
     // Set while this finished run keeps its phone on for the owner.
     phoneHold: typeof raw.phoneHold?.until === "string" ? { until: raw.phoneHold.until } : null,
+    canOpenPhone: raw.canOpenPhone === true,
     videoUrl: safeUrl(raw.videoUrl),
     webVideoUrl: safeUrl(raw.webVideoUrl),
     error: text(raw.error),

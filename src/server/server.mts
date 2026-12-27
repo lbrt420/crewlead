@@ -97,8 +97,11 @@ async function listRuns(): Promise<RunRecord[]> {
     // Fixture runs are frozen in time; only real runs get the liveness check.
     .map((r) => (demo ? sampleDates(r) : effectiveRun(r)))
     .map((r) => {
-      const hold = demo || !config.phone ? null : readHoldNote(dataDir, r.id);
-      return hold ? { ...r, phoneHold: { since: hold.since, until: hold.until } } : r;
+      if (demo || !config.phone) return r;
+      const hold = readHoldNote(dataDir, r.id);
+      if (hold) return { ...r, phoneHold: { since: hold.since, until: hold.until } };
+      // A finished run whose phone is off can get it back with "Open the phone".
+      return canOpenPhone(r) ? { ...r, canOpenPhone: true } : r;
     })
     .sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)));
 }
@@ -463,6 +466,22 @@ async function addNote(issueId: string, text: string): Promise<{ at: string; tex
 }
 
 const runChanges = new RunChanges({ repoRoot });
+// "Open the phone" runs the walkthrough step alone, so the run needs one, a
+// scope with an app in it, and something built to show.
+const canOpenPhone = (r: RunRecord): boolean =>
+  ["done", "failed", "stopped"].includes(r.status) &&
+  (r.scope === "app" || r.scope === "full stack") &&
+  Boolean(r.workflow?.steps.some((s) => s.kind === "walkthrough")) &&
+  (r.commits?.length ?? 0) > 0;
+
+// What the walker is told when the owner only wants the phone back.
+const PHONE_ONLY = [
+  "The owner wants to use the app on the phone themselves. This attempt tests nothing.",
+  "In the walkthrough step do only this: start the backend the usual way, build and launch the app through the device bridge, and look once to see that its first screen shows.",
+  "Report exactly one check, \"The app opens on the phone\", and finish.",
+  "Leave everything running when you finish: the backend, the database and the app. Do not log in, do not change data, do not commit.",
+].join(" ");
+
 const getRun = async (id: string): Promise<RunRecord | null> => (await listRuns()).find((r) => r.id === id) ?? null;
 
 // Demo chats are written to a throwaway folder, never into the repo.
@@ -757,10 +776,19 @@ const server = createServer(async (req, res) => {
     // The owner's hands on a phone that a finished run keeps on. The same
     // few commands an agent has, sent on to that run's bridge with its
     // secret, which stays on this computer.
-    const phoneMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/phone\/(screen|tap|swipe|text|key|restart|stop)$/);
+    const phoneMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/phone\/(screen|tap|swipe|text|key|restart|stop|open)$/);
     if (phoneMatch) {
       const [, issueId, what] = phoneMatch;
       if (!ISSUE_ID.test(issueId)) return send(res, 400, { error: "bad_issue_id" });
+      if (what === "open") {
+        if (req.method !== "POST") return send(res, 405, { error: "method_not_allowed" });
+        if (demo || !config.phone) return send(res, 409, { error: "no_phone", message: "No phone is set up in config.json." });
+        const run = await getRun(issueId);
+        if (!run) return send(res, 404, { error: "run_not_found", message: `No run for ${issueId}` });
+        if (run.phoneHold) return send(res, 409, { error: "phone_on", message: "This run's phone is already on." });
+        if (!canOpenPhone(run)) return send(res, 409, { error: "no_phone", message: "This run has no app to show on a phone." });
+        return send(res, 202, await continueRun({ issueId, text: PHONE_ONLY, steps: ["walkthrough"], repoRoot, runsDir }));
+      }
       const wantsGet = what === "screen";
       if (req.method !== (wantsGet ? "GET" : "POST")) return send(res, 405, { error: "method_not_allowed" });
       const hold = demo ? null : readHoldNote(dataDir, issueId);

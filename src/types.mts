@@ -371,6 +371,8 @@ export interface RunRecord {
   merge?: MergeState | null;
   /** Set by the dashboard, never stored: this run keeps its phone on for the owner. */
   phoneHold?: { since: string; until: string } | null;
+  /** Set by the dashboard, never stored: "Open the phone" would work for this run. */
+  canOpenPhone?: boolean;
   // Set while the walkthrough waits in line for the agent phone: who has it,
   // how many runs are ahead, and since when this one waits.
   phoneWait?: { holder: string; ahead: number; since: string } | null;

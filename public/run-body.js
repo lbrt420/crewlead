@@ -640,6 +640,8 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
   let liveTimer = null;
   // The owner's own phone, while a finished run keeps it on.
   let hands = null;
+  // Per run: an "Open the phone" request in flight, or why it was refused.
+  const phoneOpen = {};
 
   function liveMode() {
     if (!run) return "none";
@@ -662,12 +664,32 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
     const panel = dom.panels.live;
     const mode = liveMode();
     const inLine = mode === "live" ? phoneLineText() : null;
-    renderInto(panel, JSON.stringify([run?.id, mode, run?.videoUrl, run?.webVideoUrl, inLine]), () => {
+    const opening = run ? (phoneOpen[run.id] ?? null) : null;
+    const offer = Boolean(run?.canOpenPhone && ctx.canStartRuns);
+    renderInto(panel, JSON.stringify([run?.id, mode, run?.videoUrl, run?.webVideoUrl, inLine, offer, opening]), () => {
       liveImg = null;
       liveStamp = null;
       hands?.stop();
       hands = mode === "hands" ? phoneHands(run) : null;
       if (hands) return hands.el;
+      // The phone is off: one click starts this branch's app on it again.
+      const openRow = offer
+        ? h(
+            "div",
+            { class: "live-open" },
+            h(
+              "button",
+              { class: "btn btn-primary", type: "button", disabled: opening?.busy || null, dataset: { focusKey: `phone-open:${run.id}` }, onclick: () => openPhone(run) },
+              icon("walker"),
+              opening?.busy ? "Starting" : "Open the phone",
+            ),
+            h(
+              "p",
+              { class: "field-hint", role: opening?.error ? "alert" : null },
+              opening?.error ?? "Starts this branch's app on the phone for you. A short walkthrough step starts the backend and builds the app first, a few minutes.",
+            ),
+          )
+        : null;
       if (mode === "video") {
         const film = (src, label, wide) =>
           src
@@ -679,6 +701,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
         return h(
           "div",
           { class: "live-wrap" },
+          openRow,
           ...film(run.videoUrl, "App walkthrough, with a voice over of what the agent did", false),
           ...film(run.webVideoUrl, "Web walkthrough, with a voice over of what the agent did", true),
         );
@@ -695,6 +718,7 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
           body: "There is no phone or browser: the workflow has no walkthrough step, or the change is backend only.",
         });
       }
+      if (mode === "ended" && openRow) return h("div", { class: "live-wrap" }, openRow);
       if (mode === "ended") {
         return tabNote({
           iconName: "report",
@@ -705,6 +729,23 @@ export function setupRunBody({ getRun, onTabShown, announce, onAsked, leadBadge 
       return null;
     });
     paintLiveTimer();
+  }
+
+  async function openPhone(target) {
+    if (phoneOpen[target.id]?.busy) return;
+    phoneOpen[target.id] = { busy: true, error: null };
+    renderLive();
+    let error = null;
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(target.id)}/phone/open`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      if (!res.ok) error = (await res.json().catch(() => ({}))).message ?? "The phone could not be started.";
+    } catch {
+      error = "No answer from the dashboard server";
+    }
+    // On success the run shows as queued with the next poll, and the offer goes.
+    phoneOpen[target.id] = error ? { busy: false, error } : { busy: true, error: null };
+    if (!error) setTimeout(() => delete phoneOpen[target.id], 15_000);
+    renderLive();
   }
 
   // Polls only while the Live tab shows a running phone, and swaps in a new
