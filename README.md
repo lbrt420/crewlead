@@ -215,6 +215,8 @@ A run keeps the workflow it started with, so editing one never changes a run. Th
 
 Add the step "Independent check" to a workflow and a model from another provider (OpenAI, DeepSeek, Zhipu GLM, Gemini, Mistral, Kimi, OpenRouter, or your own server) reads each finished change before it is pushed. It looks for anything rogue, removed or skipped, with the issue as its yardstick. When it finds something, or cannot finish, the push is held and you see the findings on the Pull request step.
 
+![The workflow editor with the Independent check step set to a DeepSeek model](docs/screenshots/independent-check.png)
+
 Keys go in Settings, under "Checker models". A run with this step sends its diff and its issue text to the provider you pick. See [docs/checker.md](docs/checker.md) for what is sent, where keys live and what this step cannot do.
 
 ## The agent phone (experimental)
