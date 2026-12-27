@@ -155,14 +155,15 @@ export function patchStore(onChange) {
 
 // A file as a row that opens its lines. The box for the lines is always in
 // the page, so the button can name it whether it is open or not.
-export function fileItem({ file, open, tag, panelId, onToggle, body }) {
+// `focusKey`: for a list where one path can have more than one row.
+export function fileItem({ file, open, tag, panelId, onToggle, body, focusKey = `file:${file.path}` }) {
   const known = file.added !== null && file.removed !== null;
   return h(
     "li",
     { class: "file-item" },
     h(
       "button",
-      { class: "file file-toggle", type: "button", "aria-expanded": String(open), "aria-controls": panelId, dataset: { focusKey: `file:${file.path}` }, onclick: onToggle },
+      { class: "file file-toggle", type: "button", "aria-expanded": String(open), "aria-controls": panelId, dataset: { focusKey }, onclick: onToggle },
       icon("chevron"),
       diffBar(known ? file.added : 0, known ? file.removed : 0),
       pathLabel(file.path),

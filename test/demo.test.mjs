@@ -82,7 +82,9 @@ test("a fresh demo shows its newest sample date as a few minutes old", async () 
   for (const [i, run] of runs.entries()) {
     const after = served.runs[i];
     assert.equal(Date.parse(after.startedAt) - Date.parse(served.runs[0].startedAt), Date.parse(run.startedAt) - Date.parse(runs[0].startedAt), run.id);
-    assert.deepEqual({ ...after, startedAt: null, finishedAt: null, phases: null }, { ...run, startedAt: null, finishedAt: null, phases: null }, run.id);
+    // Dates move; nothing else may. The check's result carries one date of its own.
+    const still = (r) => ({ ...r, startedAt: null, finishedAt: null, phases: null, check: r.check ? { ...r.check, at: null } : r.check });
+    assert.deepEqual(still(after), still(run), run.id);
   }
   // The files themselves keep their dates.
   assert.ok((await runFile("DEMO-12")).includes("2026-01-15T09:00:00.000Z"));

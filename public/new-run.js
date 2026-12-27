@@ -3,7 +3,7 @@
 
 import { settingsLinkParts } from "/ui.js";
 import { roundsOf } from "/workflow-rules.js";
-import { isWalked, library, namedSteps, NOT_WALKED, workflowSelect } from "/workflows.js";
+import { isWalked, library, namedSteps, NOT_WALKED, sentTo, workflowSelect } from "/workflows.js";
 
 const SEARCH_DEBOUNCE_MS = 300;
 // The server itself waits up to 15 s for Linear before it answers.
@@ -395,7 +395,7 @@ export function setupNewRun({ h, icon, idChip, modelBadge, timeLabel, safeUrl, t
           { class: "plan-step", dataset: { loop: repeats(i) ? "true" : null } },
           h("span", { class: "plan-node", "aria-hidden": "true" }),
           h("span", { class: "plan-label" }, step.label),
-          step.who ? h("span", { class: "plan-who" }, step.who) : modelBadge(capabilities?.models?.find((m) => m.id === step.model)?.short),
+          step.who ? h("span", { class: "plan-who" }, step.who) : modelBadge(step.kind === "check" ? step.model : capabilities?.models?.find((m) => m.id === step.model)?.short),
         ),
       ),
     );
@@ -424,6 +424,7 @@ export function setupNewRun({ h, icon, idChip, modelBadge, timeLabel, safeUrl, t
       h("div", { class: "field" }, h("label", { class: "field-label", for: select.id }, icon("orchestration"), "Workflow"), select),
       plannedSteps(workflow),
       ...(note ? [h("p", { class: "plan-loop-note" }, icon(isWalked(workflow) ? "back" : "alert"), note)] : []),
+      ...(sentTo(workflow) ? [h("p", { class: "plan-loop-note" }, icon("external"), sentTo(workflow))] : []),
     );
     if (had) select.focus();
   }

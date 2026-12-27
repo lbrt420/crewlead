@@ -302,6 +302,18 @@
               <p class="setting-error" id="alerts-error" role="alert"></p>
             </section>
 
+            <section class="settings-card checker-card" aria-labelledby="checker-title">
+              <div class="settings-card-head">
+                <h2 id="checker-title">Checker models</h2>
+              </div>
+              <p class="setting-hint">
+                A model from another provider can read each finished change before it is pushed, and hold the push when something looks rogue or skipped.
+                Save a key here, then add the step Independent check to a workflow. A run with that step sends its diff and its issue text to the provider you pick.
+                Keys stay in a file on this computer and are never shown again.
+              </p>
+              <div class="checker-list" id="checker-list"></div>
+            </section>
+
             <section class="settings-card" aria-labelledby="defaults-title">
               <div class="settings-card-head">
                 <h2 id="defaults-title">Workflows</h2>

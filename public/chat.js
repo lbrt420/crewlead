@@ -2,7 +2,7 @@
 // Both show the same one thread, which moves to where it is needed. What the lead writes goes through renderMarkdown, never into HTML.
 
 import { renderMarkdown } from "./run-body.js";
-import { isWalked, library, NOT_WALKED, stepsLine, workflowSelect } from "./workflows.js";
+import { isWalked, library, NOT_WALKED, sentTo, stepsLine, workflowSelect } from "./workflows.js";
 import { h, icon, idChip, renderInto, safeUrl, settingsLinkParts, statusDot, text, timeLabel } from "./ui.js";
 
 const LIST_POLL_MS = 5_000;
@@ -207,6 +207,7 @@ export function setupChat({ getRun, openRun, announce }) {
       }),
       h("p", null, stepsLine(w)),
       isWalked(w) ? null : h("p", { dataset: { tone: "warn" } }, NOT_WALKED),
+      sentTo(w) ? h("p", null, sentTo(w)) : null,
     );
   }
 

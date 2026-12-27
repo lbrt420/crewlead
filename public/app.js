@@ -13,6 +13,8 @@ import { setupAutoHideHeader } from "/chrome.js";
 import { setupPairing } from "/pairing.js";
 import { rebuild } from "/diff.js";
 import { setupHeldFiles } from "/held-files.js";
+import { checkLine, normalizeCheck, setupCheckFindings } from "/check-findings.js";
+import { checkers, setupCheckerSettings } from "/checker.js";
 import {
   ICONS,
   count,
@@ -96,6 +98,7 @@ const PHASE_FALLBACK = {
   review: "Review the diff against the issue",
   walkthrough: "Walk the acceptance checks on the running change",
   pr: "Open the pull request",
+  check: "A model from another provider reads the finished change",
   report: "Publish the report page with screenshots",
 };
 
@@ -313,8 +316,10 @@ function normalizeRun(raw) {
     files: Array.isArray(raw.files) ? raw.files.map(normalizeFile).filter(Boolean) : [],
     prError:
       raw.prError && typeof raw.prError === "object" && text(raw.prError.code)
-        ? { code: raw.prError.code, message: text(raw.prError.message), held: normalizeHeld(raw.prError) }
+        ? { code: raw.prError.code, message: text(raw.prError.message), held: normalizeHeld(raw.prError), check: text(raw.prError.check) }
         : null,
+    // What another provider's model said about this attempt's commit.
+    check: normalizeCheck(raw.check),
   };
 }
 
@@ -388,6 +393,7 @@ function runIcon(run) {
   if (run.status === "blocked") return "alert";
   if (run.status === "stopped") return "stop";
   const phase = currentPhase(run);
+  if (phase?.key === "check") return "shield";
   return phase?.agent ?? (ICONS[phase?.key] ? phase.key : "runs");
 }
 
@@ -661,7 +667,7 @@ function canOpenPr(run) {
 }
 
 function prAction(id) {
-  return state.prActions[id] ?? { stage: "idle", error: null, sensitive: null, held: null, attempt: null, startedAt: null };
+  return state.prActions[id] ?? { stage: "idle", error: null, sensitive: null, held: null, check: null, attempt: null, startedAt: null };
 }
 
 function setPrAction(id, patch, focusKey) {
@@ -711,6 +717,14 @@ function heldBack(run) {
 
 const heldList = setupHeldFiles({ onChange: () => render(), focus: focusInPipeline });
 
+// Why the independent check holds this push: written on the run when it
+// ended, or the answer to a push tried from this page.
+function checkNote(run) {
+  return run.prError?.check ?? refusedHere(run)?.check ?? null;
+}
+
+const checkList = setupCheckFindings({ onChange: () => render(), focus: focusInPipeline });
+
 const SENSITIVE_FALLBACK = "The branch changes files that run in CI or build tooling. Read the diff first.";
 // The rows under it name the files, so the sentence does not repeat them.
 const SENSITIVE_LISTED = "The branch changes files that run in CI, in builds or steer later agents. Read them before you push.";
@@ -727,7 +741,8 @@ const PR_ERRORS = {
 };
 const PR_NO_ANSWER = "No answer from the dashboard server. Check GitHub before trying again.";
 
-async function sendPr(run, allowSensitive) {
+// `allow`: the holds this page showed and the owner said yes to.
+async function sendPr(run, allow) {
   if (prAction(run.id).stage === "sending") return;
   setPrAction(run.id, { stage: "sending", error: null, startedAt: new Date().toISOString() }, `pr-progress:${run.id}`);
 
@@ -735,8 +750,8 @@ async function sendPr(run, allowSensitive) {
   try {
     // A plain click sends no body: the server reads one only as the answer
     // to the second warning.
-    const init = allowSensitive
-      ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ allowSensitive: true }) }
+    const init = allow
+      ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(allow) }
       : { method: "POST" };
     const res = await fetch(`/api/runs/${encodeURIComponent(run.id)}/pr`, {
       ...init,
@@ -747,22 +762,28 @@ async function sendPr(run, allowSensitive) {
     else {
       const code = text(body?.error);
       const message = text(body?.message)?.trim() ?? PR_ERRORS[code] ?? `The server refused the push (${res.status}).`;
-      outcome = code === "sensitive_paths" ? { sensitive: message, held: normalizeHeld(body) } : { error: message };
+      const check = text(body?.check);
+      if (code === "sensitive_paths") outcome = { sensitive: message, held: normalizeHeld(body), check };
+      else if (code === "check_held" && check) outcome = { check };
+      else outcome = { error: message };
     }
   } catch {
     // The push may have landed before the connection dropped.
     outcome = { error: PR_NO_ANSWER };
   }
 
-  if (outcome.sensitive || outcome.error) {
+  if (outcome.sensitive || outcome.check || outcome.error) {
+    // A refusal names everything that still holds the push: it replaces what was shown.
+    const refused = Boolean(outcome.sensitive || outcome.check);
     setPrAction(
       run.id,
       {
         stage: "idle",
         error: outcome.error ?? null,
-        sensitive: outcome.sensitive ?? prAction(run.id).sensitive,
-        held: outcome.sensitive ? outcome.held : prAction(run.id).held,
-        attempt: outcome.sensitive ? attemptOf(run) : prAction(run.id).attempt,
+        sensitive: refused ? (outcome.sensitive ?? null) : prAction(run.id).sensitive,
+        held: refused ? (outcome.held ?? null) : prAction(run.id).held,
+        check: refused ? (outcome.check ?? null) : prAction(run.id).check,
+        attempt: refused ? attemptOf(run) : prAction(run.id).attempt,
       },
       `pr-open:${run.id}`,
     );
@@ -785,9 +806,14 @@ async function sendPr(run, allowSensitive) {
 
 function renderPrAction(run) {
   if (!canOpenPr(run)) return null;
-  const act = prAction(run.id);
+  let act = prAction(run.id);
+  // A question left open belongs to the attempt it was asked about: a new
+  // attempt may be held for reasons this page has not shown yet.
+  if (act.stage.startsWith("confirm") && act.asked !== attemptOf(run)) act = { ...act, stage: "idle" };
   const sensitive = sensitiveNote(run);
   const held = sensitive ? heldBack(run) : null;
+  const checked = checkNote(run);
+  const warned = Boolean(sensitive || checked);
   const base = run.base ? run.base.replace(/^origin\//, "") : null;
   const branch = run.branch ?? "the branch";
 
@@ -808,7 +834,7 @@ function renderPrAction(run) {
   if (act.stage === "confirm" || act.stage === "confirm-sensitive") {
     const risky = act.stage === "confirm-sensitive";
     const question = risky
-      ? "These files run with repo secrets in CI. Push anyway?"
+      ? [sensitive ? "These files run with repo secrets in CI." : null, checked ? "The independent check wants this change read first." : null, "Push anyway?"].filter(Boolean).join(" ")
       : `Push ${branch} to GitHub and open a PR${base ? ` against ${base}` : ""}?`;
     return h(
       "div",
@@ -824,7 +850,7 @@ function renderPrAction(run) {
             class: risky ? "btn btn-warn" : "btn btn-primary",
             type: "button",
             dataset: { focusKey: `pr-confirm:${run.id}` },
-            onclick: () => sendPr(run, risky),
+            onclick: () => sendPr(run, risky ? { allowSensitive: Boolean(sensitive), allowCheck: Boolean(checked) } : null),
           },
           risky ? "Push anyway" : "Confirm",
         ),
@@ -844,9 +870,10 @@ function renderPrAction(run) {
 
   return h(
     "div",
-    { class: "pr-action", dataset: { tone: sensitive ? "warn" : "neutral" } },
+    { class: "pr-action", dataset: { tone: warned ? "warn" : "neutral" } },
     sensitive ? h("p", { class: "pr-warning" }, icon("alert"), h("span", null, held ? SENSITIVE_LISTED : sensitive)) : null,
     held ? heldList.view(run, held) : null,
+    checked ? h("div", { class: "check-held", dataset: { after: String(Boolean(sensitive)) } }, checkList.view(run, checked)) : null,
     // Always in the tree: a live region only speaks when its text changes.
     h("p", { class: "pr-error", role: "alert" }, act.error ?? ""),
     h(
@@ -855,18 +882,18 @@ function renderPrAction(run) {
       h(
         "button",
         {
-          class: sensitive ? "btn btn-warn" : "btn btn-primary",
+          class: warned ? "btn btn-warn" : "btn btn-primary",
           type: "button",
           dataset: { focusKey: `pr-open:${run.id}` },
           onclick: () =>
             setPrAction(
               run.id,
-              { stage: sensitive ? "confirm-sensitive" : "confirm", error: null },
+              { stage: warned ? "confirm-sensitive" : "confirm", error: null, asked: attemptOf(run) },
               `pr-question:${run.id}`,
             ),
         },
-        sensitive ? null : icon("pr"),
-        sensitive ? "Push anyway" : "Push and open PR",
+        warned ? null : icon("pr"),
+        warned ? "Push anyway" : "Push and open PR",
       ),
     ),
   );
@@ -876,10 +903,13 @@ function stepSummary(run, phase) {
   if (phase.key === "pr") {
     // The amber note below already carries the file list.
     if (autoPrHeldBack(run)) return "Auto PR held this branch back.";
+    if (run.prError?.check && canOpenPr(run)) return "Held back by the independent check.";
     if (phase.status === "failed" && !phase.summary && run.prError?.message) return run.prError.message;
     const waiting = run.status === "running" || run.status === "queued";
     if (state.autoPr && waiting && phase.status === "pending") return "Opens automatically when the run finishes";
   }
+  // The run keeps the result apart from the step, so no agent can read it there.
+  if (phase.key === "check" && run.check && phase.status !== "running" && phase.status !== "pending") return checkLine(run.check);
   if (phase.key === "walkthrough" && !phase.summary) {
     const verdict = walkthroughVerdict(run, phase);
     if (verdict) return verdict;
@@ -1291,6 +1321,8 @@ function renderPipeline() {
   const activeLogKey = logPhase(run)?.key ?? null;
   const held = run && canOpenPr(run) && sensitiveNote(run) ? heldBack(run) : null;
   if (held) heldList.sync(run, held);
+  const findings = Boolean(run?.check && canOpenPr(run) && checkNote(run));
+  if (findings) checkList.sync(run);
   const signature = JSON.stringify([
     mode,
     run,
@@ -1304,6 +1336,8 @@ function renderPipeline() {
     // Which flagged files are open and how far their lines have loaded: left
     // out, an opened row would stay shut until something else changed.
     held ? heldList.signature(run, held) : null,
+    // The same for the files the independent check's findings point at.
+    findings ? checkList.signature(run) : null,
     state.expanded,
   ]);
   // Keeps the place inside an open diff when another one loads.
@@ -1736,6 +1770,7 @@ async function loadCapabilities() {
     newRun.setCapabilities(caps);
     workflows.setCapabilities(caps);
     settings.setCapabilities(caps);
+    checkerSettings.setCapabilities(caps);
     alerts.setCapabilities(caps);
     settings.load();
     capabilitiesLoaded = true;
@@ -1950,6 +1985,8 @@ function applyHash() {
   if (state.view === "chat") chat.show(target);
   if (state.view === "workflows") workflows.show(target);
   else workflows.hide();
+  // Another tab or device may have saved or removed a key.
+  if (state.view === "settings" && state.canStartRuns) void checkers.load();
   syncLog();
   if (state.view === "orchestration") pinLog();
 }
@@ -1996,6 +2033,8 @@ const workflows = setupWorkflows({
 });
 // Another tab or device may have changed them.
 window.addEventListener("focus", () => state.canStartRuns && void library.load());
+// A key saved in another tab makes a waiting check step usable.
+window.addEventListener("focus", () => state.canStartRuns && (state.view === "workflows" || state.view === "settings") && void checkers.load());
 
 const settings = setupSettings({
   announce: (message) => {
@@ -2004,6 +2043,12 @@ const settings = setupSettings({
   onChange: (next) => {
     state.autoPr = next.autoPr;
     render();
+  },
+});
+
+const checkerSettings = setupCheckerSettings({
+  announce: (message) => {
+    dom.announcer.textContent = message;
   },
 });
 

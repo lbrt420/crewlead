@@ -342,3 +342,62 @@
     padding: var(--space-3) var(--space-4) calc(var(--space-3) + env(safe-area-inset-bottom));
   }
 }
+
+/* The independent check: who gets the diff, said on the step itself. */
+.workflow-check-model {
+  height: 44px;
+  padding: 0 var(--space-3);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.workflow-check-model:hover:not(:read-only) {
+  border-color: var(--rail-heading);
+}
+
+.workflow-check-model:active:not(:read-only) {
+  background: var(--ground);
+}
+
+.workflow-check-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--rail-text);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.workflow-check-note > .icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  color: var(--rail-accent);
+}
+
+.workflow-check-note[data-tone="warn"] {
+  color: #f2c27a;
+}
+
+.workflow-check-note[data-tone="warn"] > .icon {
+  color: inherit;
+}
+
+.workflow-check-note .error-link,
+.workflow-status .error-link {
+  color: var(--rail-accent);
+  font-weight: 700;
+}
+
+.workflow-check-note .error-link:hover,
+.workflow-status .error-link:hover {
+  color: var(--rail-strong);
+}
+
+.workflow-check-note .error-link:active,
+.workflow-status .error-link:active {
+  opacity: 0.8;
+}

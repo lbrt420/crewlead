@@ -1,13 +1,14 @@
 // The owner's workflows: the shared list for the pickers, and the editor.
 
-import { emptyNote, h, icon, renderInto, text } from "/ui.js";
-import { INSTRUCTIONS_MAX, KINDS, LABEL_MAX, MAX_FIX_ROUNDS, MAX_STEPS, NAME_MAX, namedSteps, orderProblem, stepsLine, workflowProblem } from "/workflow-rules.js";
+import { emptyNote, h, icon, renderInto, settingsLinkParts, text } from "/ui.js";
+import { checkers } from "/checker.js";
+import { CHECK_MODEL_MAX, CHECK_NOTE, INSTRUCTIONS_MAX, KINDS, LABEL_MAX, MAX_FIX_ROUNDS, MAX_STEPS, NAME_MAX, namedSteps, orderProblem, stepsLine, workflowProblem } from "/workflow-rules.js";
 
 const TIMEOUT_MS = 8000;
 const NEW = "new";
 // Lighter work: these follow a list or write up what already happened.
 const LIGHT = new Set(["walkthrough", "report"]);
-export const STEP_ICON = { plan: "planner", implement: "implementer", review: "reviewer", walkthrough: "walker", report: "report", custom: "pencil" };
+export const STEP_ICON = { plan: "planner", implement: "implementer", review: "reviewer", walkthrough: "walker", report: "report", custom: "pencil", check: "shield" };
 
 async function api(path, body) {
   let res;
@@ -73,6 +74,15 @@ export function workflowSelect({ id, value, onChange, disabled = false }) {
 export const isWalked = (w) => w.steps.some((s) => s.kind === "walkthrough");
 export const NOT_WALKED = "Nobody tries this on the running app, so it always waits for your look.";
 
+const checkStep = (w) => w.steps.find((s) => s.kind === "check") ?? null;
+/** For a workflow with the independent check: who gets the diff. Null without one. */
+export function sentTo(w) {
+  const step = checkStep(w);
+  if (!step) return null;
+  const who = checkers.find(step.provider)?.name ?? "another provider";
+  return `Independent check: the diff and the issue text of this run are sent to ${who} (${step.model}).`;
+}
+
 // ---------- the editor ----------
 
 export function setupWorkflows({ announce }) {
@@ -94,7 +104,7 @@ export function setupWorkflows({ announce }) {
   const unfolded = new Set();
   let foot = null;
 
-  const strip = (w) => JSON.stringify({ name: w.name.trim(), fixRounds: w.fixRounds, steps: w.steps.map(({ kind, model, instructions, label }) => ({ kind, model, instructions: instructions.trim(), label: label?.trim() })) });
+  const strip = (w) => JSON.stringify({ name: w.name.trim(), fixRounds: w.fixRounds, steps: w.steps.map(({ kind, model, instructions, label, provider }) => ({ kind, model: model.trim(), instructions: instructions.trim(), label: label?.trim(), provider })) });
   const savedOf = (id) => library.workflows?.find((w) => w.id === id) ?? null;
   const toDraft = (w) => ({ ...structuredClone(w), steps: w.steps.map((s) => ({ ...s, lid: ++nextId })) });
   const isDirty = (id) => drafts.has(id) && strip(drafts.get(id)) !== base.get(id);
@@ -103,7 +113,16 @@ export function setupWorkflows({ announce }) {
     base.set(id, from);
   };
   const modelFor = (kind) => (models.find((m) => m.short === (LIGHT.has(kind) ? "sonnet" : "opus")) ?? models[0])?.id ?? "";
-  const newStep = (kind) => ({ kind, model: modelFor(kind), instructions: "", ...(kind === "custom" ? { label: "" } : {}), lid: ++nextId });
+  // A provider that can already be called comes first: the step then works as it is added.
+  const firstChecker = () => checkers.providers?.find((p) => p.ready) ?? checkers.providers?.[0] ?? null;
+  function newStep(kind) {
+    const lid = ++nextId;
+    if (kind !== "check") return { kind, model: modelFor(kind), instructions: "", ...(kind === "custom" ? { label: "" } : {}), lid };
+    const p = firstChecker();
+    return { kind, provider: p?.id ?? "", model: p?.models[0] ?? "", instructions: "", lid };
+  }
+  // Everything that keeps this draft from being saved: the shared rules, then a provider that cannot be called yet.
+  const problemOf = (d) => workflowProblem(d, models.map((m) => m.id), checkers.providers?.map((p) => p.id) ?? null) ?? (checkStep(d) ? checkers.problemFor(checkStep(d).provider) : null);
 
   function draft() {
     if (!open) return null;
@@ -184,12 +203,14 @@ export function setupWorkflows({ announce }) {
     edit((d) => {
       const at = (k) => d.steps.findIndex((s) => s.kind === k);
       const before = (k) => (at(k) < 0 ? d.steps.length : at(k));
-      const where = { plan: before("implement"), report: d.steps.length, walkthrough: before("report"), custom: before("report"), implement: before("report"), review: Math.min(before("walkthrough"), before("report")) }[kind];
+      // The check reads the finished change, so steps that write code go in front of it.
+      const tail = Math.min(before("check"), before("report"));
+      const where = { plan: before("implement"), report: d.steps.length, check: before("report"), walkthrough: tail, custom: tail, implement: tail, review: Math.min(before("walkthrough"), tail) }[kind];
       const step = newStep(kind);
       d.steps.splice(where, 0, step);
       if (kind === "custom") unfolded.add(step.lid);
       announce(`${KINDS[kind].label} added`);
-      focusNext = kind === "custom" ? `label:${step.lid}` : `model:${step.lid}`;
+      focusNext = kind === "custom" ? `label:${step.lid}` : kind === "check" ? `provider:${step.lid}` : `model:${step.lid}`;
     });
   }
   let focusNext = null;
@@ -208,13 +229,15 @@ export function setupWorkflows({ announce }) {
         icon(mark),
       );
     };
-    const model = h(
+    const model = step.kind === "check" ? null : h(
       "select",
       { class: "field-select", "aria-label": `Model for ${name}`, disabled: !canEdit || null, dataset: { focusKey: `model:${step.lid}` } },
       models.map((m) => h("option", { value: m.id }, m.label)),
     );
-    model.value = step.model;
-    model.addEventListener("change", () => typed(() => (step.model = model.value)));
+    if (model) {
+      model.value = step.model;
+      model.addEventListener("change", () => typed(() => (step.model = model.value)));
+    }
 
     const words = h("textarea", {
       class: "workflow-words", id: `words-${step.lid}`, rows: "4", maxlength: String(INSTRUCTIONS_MAX), readonly: !canEdit || null, dataset: { focusKey: `words:${step.lid}` },
@@ -245,9 +268,46 @@ export function setupWorkflows({ announce }) {
         "div",
         { class: "workflow-card" },
         h("div", { class: "workflow-card-head" }, h("div", { class: "workflow-card-name" }, title, h("p", null, kind.hint)), h("div", { class: "workflow-tools" }, mover(-1, "up", "up"), mover(1, "down", "down"), removeButton(step, name))),
-        h("div", { class: "workflow-card-body" }, model, more),
+        h("div", { class: "workflow-card-body" }, model ?? checkPickers(step), more),
       ),
     );
+  }
+
+  // The independent check: which provider, and which of its models. The model
+  // is free text with suggestions, because providers rename theirs often.
+  function checkPickers(step) {
+    const all = checkers.providers;
+    if (!all) return h("p", { class: "workflow-check-note" }, checkers.error ?? "Loading the providers");
+    const provider = h(
+      "select",
+      { class: "field-select", "aria-label": "Provider of the independent check", disabled: !canEdit || null, dataset: { focusKey: `provider:${step.lid}` } },
+      all.map((p) => h("option", { value: p.id }, p.ready ? p.name : `${p.name} (${p.custom ? "not set up" : "no key"})`)),
+    );
+    provider.value = step.provider;
+    provider.addEventListener("change", () =>
+      edit(() => {
+        const was = checkers.find(step.provider);
+        // A suggested name belongs to the provider it came from; a typed one is the owner's.
+        if (!step.model.trim() || was?.models.includes(step.model)) step.model = checkers.find(provider.value)?.models[0] ?? "";
+        step.provider = provider.value;
+        focusNext = `provider:${step.lid}`;
+      }),
+    );
+    const picked = checkers.find(step.provider);
+    const listId = `check-models-${step.lid}`;
+    const model = h("input", {
+      class: "search-input workflow-check-model", type: "text", list: listId, maxlength: String(CHECK_MODEL_MAX), placeholder: "Model name", "aria-label": "Model of the independent check",
+      autocomplete: "off", autocapitalize: "off", spellcheck: "false", readonly: !canEdit || null, dataset: { focusKey: `model:${step.lid}` },
+    });
+    model.value = step.model;
+    model.addEventListener("input", () => typed(() => (step.model = model.value)));
+    const missing = checkers.problemFor(step.provider);
+    return [
+      provider,
+      h("div", null, model, h("datalist", { id: listId }, (picked?.models ?? []).map((m) => h("option", { value: m })))),
+      h("p", { class: "workflow-check-note" }, icon("external"), h("span", null, CHECK_NOTE.replace("this provider", picked?.name ?? "this provider"))),
+      missing ? h("p", { class: "workflow-check-note", dataset: { tone: "warn" } }, icon("alert"), h("span", null, settingsLinkParts(missing))) : null,
+    ];
   }
 
   function removeButton(step, name) {
@@ -284,12 +344,13 @@ export function setupWorkflows({ announce }) {
     if (!foot) return;
     const d = draft();
     const dirty = isDirty(open);
-    const problem = workflowProblem(d, models.map((m) => m.id));
+    const problem = problemOf(d);
     foot.save.setAttribute("aria-disabled", String(!dirty || saving || !canEdit));
     foot.label.textContent = saving ? "Saving" : "Save";
     foot.undo.hidden = !dirty;
     const note = message ?? (dirty ? { tone: problem ? "warn" : "neutral", text: problem ?? "Not saved yet" } : { tone: "neutral", text: "" });
-    if (foot.note.textContent !== note.text) foot.note.textContent = note.text;
+    // "Settings" in a message is the way there.
+    if (foot.note.textContent !== note.text) foot.note.replaceChildren(...settingsLinkParts(note.text));
     foot.note.dataset.tone = note.tone;
   }
 
@@ -384,7 +445,7 @@ export function setupWorkflows({ announce }) {
     if (saving || !canEdit || !isDirty(open)) return;
     const at = open;
     const d = draft();
-    const problem = workflowProblem(d, models.map((m) => m.id));
+    const problem = problemOf(d);
     if (problem) {
       message = { tone: "failed", text: problem };
       announce(problem);
@@ -464,6 +525,8 @@ export function setupWorkflows({ announce }) {
     // Otherwise no redraw: it would drop the caret.
     if (!drafts.has(open)) renderEditor();
   });
+  // A key saved or removed in Settings changes what the step may use.
+  checkers.listeners.add(() => visible && renderEditor());
   // The browser asks before a reload or a closed tab drops unsaved work.
   window.addEventListener("beforeunload", (event) => {
     if ([...drafts.keys()].some(isDirty)) event.preventDefault();
@@ -489,6 +552,7 @@ export function setupWorkflows({ announce }) {
         confirming = false;
       }
       if (!visible) void library.load();
+      if (!visible) void checkers.load();
       visible = true;
       // Next to the list there is room for an editor, so it is never empty.
       if (!open && library.workflows && matchMedia("(min-width: 961px)").matches) open = library.defaultId;
