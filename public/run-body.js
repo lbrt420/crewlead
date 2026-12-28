@@ -134,6 +134,7 @@ export function renderMarkdown(source) {
   const out = [];
   let paragraph = [];
   let list = null;
+  let paused = null;
   let fence = null;
 
   const flushParagraph = () => {
@@ -152,6 +153,7 @@ export function renderMarkdown(source) {
     if (/^\s*(`{3,}|~{3,})/.test(raw)) {
       flushParagraph();
       list = null;
+      paused = null;
       fence = [];
       continue;
     }
@@ -161,8 +163,14 @@ export function renderMarkdown(source) {
     const ordered = line.match(/^\s*\d+[.)]\s+(.*)$/);
     if (!line.trim()) {
       flushParagraph();
+      // A blank line between items does not restart the numbering.
+      paused = list ?? paused;
       list = null;
-    } else if (heading) {
+      continue;
+    }
+    if ((bullet || ordered) && paused?.type === (bullet ? "ul" : "ol")) list = paused;
+    paused = null;
+    if (heading) {
       flushParagraph();
       list = null;
       const level = Math.min(heading[1].length + 2, 6);

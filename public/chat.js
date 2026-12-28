@@ -239,6 +239,19 @@ export function setupChat({ getRun, openRun, announce }) {
     return h("p", { class: "chat-plan-fields" }, h("b", null, "New issue"), parts.filter(Boolean).join(" · "));
   }
 
+  // The filed issue, one click away wherever its number is shown.
+  function issueLink(plan, focusKey, label = plan?.issueId) {
+    const href = plan?.issueId ? safeUrl(plan.issueUrl) : null;
+    return href ? h("a", { class: "chat-issue", href, target: "_blank", rel: "noopener noreferrer", dataset: { focusKey } }, label, icon("external")) : null;
+  }
+
+  function noteLine(text) {
+    const plan = thread.chat.plan;
+    const at = plan?.issueId ? text.indexOf(plan.issueId) : -1;
+    const link = at < 0 ? null : issueLink(plan, `note-${at}-${text.length}`);
+    return h("p", { class: "chat-line" }, link ? h("span", null, text.slice(0, at), link, text.slice(at + plan.issueId.length)) : text);
+  }
+
   function planCard(message) {
     const plan = thread.chat.plan;
     const current = plan?.id === message.planId;
@@ -247,7 +260,6 @@ export function setupChat({ getRun, openRun, announce }) {
     const busy = answering?.planId === message.planId ? answering.action : null;
     const filed = status === "filed";
     const canFile = thread.chat.canFile && !plan?.issueId;
-    const issueUrl = current ? safeUrl(plan.issueUrl) : null;
     const answer = (action) => () => void answerPlan(message.planId, action);
     return h(
       "article",
@@ -259,9 +271,7 @@ export function setupChat({ getRun, openRun, announce }) {
         h("h3", null, current ? plan.title : "Earlier plan"),
         current ? h("span", { class: "badge" }, SCOPE[plan.scope] ?? plan.scope) : null,
         current && plan.issueId
-          ? issueUrl
-            ? h("a", { class: "chat-issue", href: issueUrl, target: "_blank", rel: "noopener noreferrer", dataset: { focusKey: "issue" } }, plan.issueId, icon("external"))
-            : idChip(plan.issueId)
+          ? (issueLink(plan, "issue") ?? idChip(plan.issueId))
           : null,
       ),
       h("div", { class: "chat-md" }, renderMarkdown(message.text.replace(/\n/g, "\n\n"))),
@@ -273,7 +283,7 @@ export function setupChat({ getRun, openRun, announce }) {
         ? h(
             "div",
             { class: "chat-plan-foot" },
-            filed ? h("p", { class: "chat-plan-state" }, PLAN_STATE.filed) : null,
+            filed ? h("p", { class: "chat-plan-state" }, PLAN_STATE.filed, " ", issueLink(plan, "issue-filed", `Open ${plan.issueId}`)) : null,
             planButton(filed ? "start" : "approve", filed ? "Start the agents" : "OK, start the agents", "Starting agents", busy, answer),
             waiting && canFile ? planButton("file", "Only file it", "Filing", busy, answer) : null,
             waiting ? planButton("decline", "Not this", "One moment", busy, answer) : null,
@@ -330,7 +340,7 @@ export function setupChat({ getRun, openRun, announce }) {
     if (m.role === "link" && CHAT_ID.test(m.chatId ?? "")) {
       return h("a", { class: "chat-link", href: `#chat/${m.chatId}`, dataset: { focusKey: m.chatId } }, icon("ask"), h("span", null, m.text), icon("chevron"));
     }
-    return h("p", { class: "chat-line" }, m.agentText ? `${m.text} ${m.agentText}` : m.text);
+    return noteLine(m.agentText ? `${m.text} ${m.agentText}` : m.text);
   }
 
   function welcome() {

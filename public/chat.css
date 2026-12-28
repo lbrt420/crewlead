@@ -469,7 +469,7 @@
   font: 600 13px/1.4 var(--font-mono);
 }
 
-.chat-plan-head .chat-issue .icon {
+.chat-issue .icon {
   width: 13px;
   height: 13px;
 }
@@ -687,4 +687,8 @@
   .chat-pulse {
     animation: none !important;
   }
+}
+
+.chat-line .chat-issue {
+  margin: 0 3px;
 }
