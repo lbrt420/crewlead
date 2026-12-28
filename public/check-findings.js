@@ -44,7 +44,8 @@ export function normalizeCheck(raw) {
 
 /** The one line on the step itself. */
 export function checkLine(check) {
-  if (check.status === "clean" && check.complete) return `Checked by ${check.by}: nothing found`;
+  // The checker's own words too: "nothing found" alone does not say what it looked at.
+  if (check.status === "clean" && check.complete) return check.summary ? `Checked by ${check.by}: nothing found. ${check.summary}` : `Checked by ${check.by}: nothing found`;
   if (check.status === "failed") return `Not checked: ${check.error ?? "the check did not finish."}`;
   const found = check.status === "concerns" ? `${plural(check.findings.length, "finding")} from ${check.by}` : check.status === "unsure" ? `${check.by} could not tell if this is fine` : `${check.by} found nothing, but did not see the whole change`;
   return check.summary ? `${found}. ${check.summary}` : `${found}.`;
