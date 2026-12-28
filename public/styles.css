@@ -523,7 +523,7 @@ a {
 }
 
 .run-head {
-  margin-bottom: var(--space-4);
+  margin-bottom: var(--space-3);
 }
 
 .run-head-top {
@@ -541,9 +541,9 @@ a {
   flex: 1;
   min-width: 0;
   color: var(--rail-strong);
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 600;
-  line-height: 1.45;
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
@@ -5927,4 +5927,41 @@ button.tool-row:focus-visible {
 .check-left-out ul {
   margin: 4px 0 0;
   padding-left: 18px;
+}
+
+/* ---------- wide screens: the left column grows ---------- */
+
+/* A run's steps used to scroll inside a small box. Here the left column is
+   as tall as its run and the view scrolls, while the run in depth stays put. */
+@media (min-width: 961px) {
+  .view-orchestration:not([data-mode="empty"], [data-mode="unreachable"]) {
+    grid-template-rows: minmax(min-content, 1fr) auto;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+  }
+
+  .view-orchestration:not([data-mode="empty"], [data-mode="unreachable"]) #pipeline-body {
+    flex: none;
+    margin-top: var(--space-2);
+    overflow: visible;
+  }
+
+  /* Its list scrolls on its own, so it needs a height now that the row has none. */
+  .view-orchestration:not([data-mode="empty"], [data-mode="unreachable"]) > .activity {
+    height: clamp(150px, 22vh, 230px);
+  }
+
+  /* As tall as the view: the top bar and the padding of .main are taken off. */
+  .view-orchestration:not([data-mode="empty"], [data-mode="unreachable"]) > .run-body {
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: calc(100dvh - var(--topbar-h) - 2 * var(--space-5));
+  }
+
+  .pipeline-tools .btn {
+    min-height: 30px;
+    padding: 3px 10px;
+    font-size: 13px;
+  }
 }
