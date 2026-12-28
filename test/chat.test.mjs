@@ -458,3 +458,55 @@ test("the lead has to say which steps a new attempt needs, and hears what was le
   await assert.rejects(callTool(t.deps, chat.id, "request_changes", { text: "x" }), /steps is required/);
   assert.match(await callTool(t.deps, chat.id, "request_changes", { text: "x", steps: ["Implement"] }), /Steps: Implement\. Left out: Plan\./);
 });
+
+const FIELDS = { priorities: ["urgent", "high", "medium", "low"], labels: { type: ["Bug", "Feature"], size: ["Small", "Large"] }, projects: [{ name: "Release 2", state: "started" }, { name: "Inbox", state: "started" }], status: "Backlog", assignee: "Sam", cycle: "Cycle 3", project: "Inbox" };
+
+test("a new issue needs its fields, and they are filed as the lead named them", async () => {
+  const t = await setup();
+  const filed = withTracker(t);
+  t.deps.issueFields = async () => FIELDS;
+  assert.deepEqual(JSON.parse(await callTool(t.deps, t.id, "issue_fields", {})), FIELDS);
+  const plan = (extra) => callTool(t.deps, t.id, "propose_plan", { ...PLAN, ...extra });
+  await assert.rejects(plan({}), /priority is required/);
+  await assert.rejects(plan({ priority: "high", labels: ["Bug"] }), /exactly one size label: Small, Large/);
+  await assert.rejects(plan({ priority: "high", labels: ["Bug", "Feature", "Small"] }), /exactly one type label/);
+  await assert.rejects(plan({ priority: "high", labels: ["bug", "small", "Nope"] }), /No such label: Nope/);
+  await assert.rejects(plan({ priority: "high", labels: ["bug", "small"], project: "Release 9" }), /no open project/);
+  await assert.rejects(plan({ priority: "high", labels: ["bug", "small"], related: ["OTHER-1"] }), /not a tracker issue id/);
+  await assert.rejects(plan({ priority: "high", labels: ["bug", "small"], related: ["DEMO-1"], blocks: ["demo-1"] }), /one way only/);
+  assert.equal((await t.store.get(t.id)).plan, null);
+
+  await plan({ priority: "high", labels: ["bug", "small"], project: "release 2", blocked_by: ["demo-4"], related: ["DEMO-5"] });
+  const fields = { priority: "high", labels: ["Bug", "Small"], project: "Release 2", links: { related: ["DEMO-5"], blockedBy: ["DEMO-4"], blocks: [] } };
+  assert.deepEqual((({ priority, labels, project, links }) => ({ priority, labels, project, links }))((await t.store.get(t.id)).plan), fields);
+  t.service.fileIssue = async (o) => (filed.push(o), { id: "DEMO-9", url: "https://linear.app/x", filedAs: "Backlog · High priority", missing: ["cycle Cycle 3"] });
+  await t.service.answerPlan(t.id, "p1", "file");
+  assert.deepEqual(filed, [{ id: "p1", title: "[WEB] Sort", description: "s\n\nb", scope: "web", ...fields }]);
+  assert.equal((await t.store.get(t.id)).plan.filedAs, "Backlog · High priority");
+  const notes = (await t.store.messages(t.id)).filter((m) => m.role === "note").map((m) => m.text);
+  assert.deepEqual(notes, ["Filed as DEMO-9: Backlog · High priority. Not set: cycle Cycle 3"]);
+});
+
+test("a changed plan keeps the filed fields, and a deleted issue is filed again in full", async () => {
+  const t = await setup();
+  const filed = withTracker(t);
+  t.deps.issueFields = async () => FIELDS;
+  await callTool(t.deps, t.id, "propose_plan", { ...PLAN, priority: "low", labels: ["Feature", "Large"] });
+  assert.equal((await t.store.get(t.id)).plan.project, "Inbox");
+  t.service.fileIssue = async (o) => (filed.push(o), { id: "DEMO-9", url: "u", filedAs: "Backlog" });
+  await t.service.answerPlan(t.id, "p1", "file");
+  await callTool(t.deps, t.id, "propose_plan", { ...PLAN, brief: "b2" });
+  const { plan } = await t.store.get(t.id);
+  assert.deepEqual([plan.issueId, plan.priority, plan.labels, plan.project], ["DEMO-9", "low", ["Feature", "Large"], "Inbox"]);
+  await t.service.forgetIssue(t.id, plan);
+  const again = (await t.store.get(t.id)).plan;
+  assert.deepEqual([again.status, again.issueId, again.filedAs, again.priority], ["waiting", null, undefined, "low"]);
+});
+
+test("a plan for an issue that exists asks for no issue fields", async () => {
+  const t = await setup();
+  t.deps.issueFields = async () => FIELDS;
+  await callTool(t.deps, t.id, "propose_plan", { ...PLAN, issue_id: "DEMO-3", priority: "low" });
+  const { plan } = await t.store.get(t.id);
+  assert.deepEqual([plan.issueId, plan.priority], ["DEMO-3", undefined]);
+});

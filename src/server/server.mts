@@ -14,7 +14,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { prNumberOf, reviewRequest, ReviewError, tryMerge } from "./review.mts";
-import { continueRun, createLinearIssue, effectiveRun, endPhoneHold, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mts";
+import { createLinearIssue, trackerFields } from "./filing.mts";
+import { continueRun, effectiveRun, endPhoneHold, FEEDBACK_MAX, LaunchError, listLinearIssues, pidAlive, startRun, stopRun, sweepLeftovers, withRunLock } from "./launcher.mts";
 import { baseRef, branchFor, config, configDir, configText, dataDir, demo, hostPath, issueIdRe as ISSUE_ID, toolDir, trackerIdRe } from "../config.mts";
 import { resolvePhoneSettings } from "../lib/phone.mts";
 import { callHeldPhone, readHoldNote } from "../lib/phone-hold.mts";
@@ -546,7 +547,8 @@ const toolDeps: ToolDeps = {
   runners: currentRunners,
   issueIdRe: trackerIdRe,
   newId: randomUUID,
-  issues: async (q) => (demo ? demoIssues() : listLinearIssues({ q })),
+  issues: async (q) => (demo ? demoIssues() : listLinearIssues({ q, all: true })),
+  issueFields: demo || !process.env.LINEAR_API_KEY ? null : trackerFields,
   workflows: workflowStore,
   openChat: (o) => chats.open({ kind: "feature", ...o }),
   runs: {

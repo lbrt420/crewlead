@@ -103,7 +103,7 @@ Found a hole? See [Reporting a security problem](#reporting-a-security-problem).
 - tmux
 - The GitHub CLI, signed in (`gh auth login`)
 - A Claude subscription token or an Anthropic API key
-- A Linear API key, for filing and reading issues
+- A Linear API key, for filing and reading issues. Filed issues can get a template, status, assignee, cycle, labels and a first comment: see [docs/issues.md](docs/issues.md)
 
 ## Try the demo first
 

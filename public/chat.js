@@ -222,6 +222,23 @@ export function setupChat({ getRun, openRun, announce }) {
     return h("button", { class: `btn ${main ? "btn-primary" : "btn-ghost"}`, type: "button", "aria-disabled": String(Boolean(busy)), dataset: { focusKey: main ? "go" : action }, onclick: answer(action) }, mark, mine ? working : label);
   }
 
+  // How the issue will be filed, or what the tracker held once it was.
+  function issueFields(plan) {
+    if (plan.filedAs) return h("p", { class: "chat-plan-fields" }, h("b", null, "In the tracker"), plan.filedAs);
+    if (plan.issueId || !plan.priority) return null;
+    const links = plan.links ?? {};
+    const linked = (ids, word) => (ids?.length ? `${word} ${ids.join(", ")}` : null);
+    const parts = [
+      `${plan.priority[0].toUpperCase()}${plan.priority.slice(1)} priority`,
+      plan.labels?.join(", "),
+      plan.project ?? "no project",
+      linked(links.blockedBy, "after"),
+      linked(links.blocks, "before"),
+      linked(links.related, "related to"),
+    ];
+    return h("p", { class: "chat-plan-fields" }, h("b", null, "New issue"), parts.filter(Boolean).join(" · "));
+  }
+
   function planCard(message) {
     const plan = thread.chat.plan;
     const current = plan?.id === message.planId;
@@ -250,6 +267,7 @@ export function setupChat({ getRun, openRun, announce }) {
       h("div", { class: "chat-md" }, renderMarkdown(message.text.replace(/\n/g, "\n\n"))),
       current ? h("details", { class: "chat-brief" }, h("summary", { dataset: { focusKey: "brief" } }, "The full plan"), // Raw, not markdown: what is approved must be shown to the letter.
         h("pre", { class: "chat-brief-text", tabindex: "0", dataset: { focusKey: "brief-text" } }, plan.brief)) : null,
+      current ? issueFields(plan) : null,
       waiting || filed ? workflowChoice(plan, busy) : null,
       waiting || filed
         ? h(

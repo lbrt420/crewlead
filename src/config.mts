@@ -220,6 +220,9 @@ export function checkConfig(raw: unknown): Config {
     }
   }
   const rawServices = section("services");
+  const rawIssues = section("issues");
+  const isLabelGroups = (v: unknown): v is Record<string, string[]> => isRecord(v) && Object.values(v).every((l) => isStringList(l) && l.length > 0);
+  const isWord = <W extends string>(word: W) => (v: unknown): v is W => v === word;
   const rawWeb = field(top, "web", "web", isRecord, "an object or null", null);
   const rawVoice = field(top, "voice", "voice", isRecord, "an object or null", null);
   const rawChecker = section("checker");
@@ -258,6 +261,13 @@ export function checkConfig(raw: unknown): Config {
       redis: field(rawServices, "redis", "services.redis", isBoolean, "true or false", false),
       // The sandbox gets text either way.
       env: Object.fromEntries(Object.entries(field(rawServices, "env", "services.env", isEnvMap, "an object of texts", {})).map(([k, v]) => [k, String(v)])),
+    },
+    issues: {
+      template: field(rawIssues, "template", "issues.template", isString, "the name of a tracker template", null),
+      status: field(rawIssues, "status", "issues.status", isString, "the name of a status", null),
+      assignee: field(rawIssues, "assignee", "issues.assignee", isWord("me"), '"me" or null', null),
+      cycle: field(rawIssues, "cycle", "issues.cycle", isWord("current"), '"current" or null', null),
+      labels: field(rawIssues, "labels", "issues.labels", isLabelGroups, 'groups of label names, like { "size": ["Small", "Large"] }', {}),
     },
     phone,
     web: rawWeb && {

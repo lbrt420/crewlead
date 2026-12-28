@@ -46,6 +46,19 @@ export interface ServicesConfig {
   env: Record<string, string>;
 }
 
+/** "issues": how an issue is filed from a chat (see docs/issues.md). */
+export interface IssuesConfig {
+  // Name of a tracker template: its text ends every issue, and its status,
+  // assignee, project and priority are the defaults.
+  template: string | null;
+  // Name of the status to file in. Left out, the template's or the team's.
+  status: string | null;
+  assignee: "me" | null;
+  cycle: "current" | null;
+  // Label groups the lead picks one label from each of, like { "size": [...] }.
+  labels: Record<string, string[]>;
+}
+
 /**
  * "phone": the agent phone and its app build (see docs/phone.md). The phone's
  * own keys are checked by lib/phone.mts when the config is read. The build
@@ -96,6 +109,7 @@ export interface Config {
   sensitivePaths: string[];
   sandbox: SandboxConfig;
   services: ServicesConfig;
+  issues: IssuesConfig;
   phone: PhoneConfig | null;
   web: WebConfig | null;
   voice: { id?: string } | null;
@@ -471,6 +485,35 @@ export interface Plan {
   status: "waiting" | "filed" | "approved" | "declined";
   // Our id for the tracker, so filing twice never makes two issues.
   fileKey?: string;
+  // How the issue is filed. Absent on a plan for an issue that exists.
+  priority?: "urgent" | "high" | "medium" | "low";
+  labels?: string[];
+  project?: string | null;
+  links?: IssueLinks;
+  // What the tracker held when the issue was read back after filing.
+  filedAs?: string;
+}
+
+/** Other issues a new one is tied to, by id. */
+export interface IssueLinks {
+  related: string[];
+  // These must land first.
+  blockedBy: string[];
+  // These wait for the new issue.
+  blocks: string[];
+}
+
+/** What the lead can pick from when it files an issue. */
+export interface TrackerFields {
+  priorities: readonly string[];
+  labels: Record<string, string[]>;
+  projects: { name: string; state: string | null }[];
+  // What the owner's settings put on every issue.
+  status: string | null;
+  assignee: string | null;
+  cycle: string | null;
+  // The project an issue gets when the lead names none.
+  project: string | null;
 }
 
 /** Something the lead wants done on this computer, waiting for the owner's OK. */

@@ -23,12 +23,12 @@ import { readHoldNote } from "../lib/phone-hold.mts";
 import { processStart } from "../lib/phone-queue.mts";
 import { asList, dig, errorCode, errorText, isRecord, isString, parseRunRecord } from "../lib/guards.mts";
 import type { CloneFate } from "../lib/run-clone.mts";
-import type { Attempt, IssueSummary, RunRecord, Scope, Ship, StoredPhase, Workflow } from "../types.mts";
+import type { Attempt, IssueSummary, RunRecord, Ship, StoredPhase, Workflow } from "../types.mts";
 
 const exec = promisify(execFile);
 
 const LINEAR_URL = "https://api.linear.app/graphql";
-const TEAM_KEY = config.issuePrefix;
+export const TEAM_KEY = config.issuePrefix;
 const TMUX_SESSION = "crewlead";
 
 export class LaunchError extends Error {
@@ -42,10 +42,10 @@ export class LaunchError extends Error {
 }
 
 // Linear's answer went wrong in a way no request of ours explains.
-const linearError = () => new LaunchError(502, "linear_error", "Linear returned an error");
+export const linearError = () => new LaunchError(502, "linear_error", "Linear returned an error");
 
 /** The "data" of Linear's answer. Its shape is checked by whoever asked. */
-async function linear(query: string, variables: Record<string, unknown>): Promise<unknown> {
+export async function linear(query: string, variables: Record<string, unknown>): Promise<unknown> {
   const key = process.env.LINEAR_API_KEY;
   if (!key) throw new LaunchError(503, "linear_not_configured", "LINEAR_API_KEY is not set on the server");
   const res = await fetch(LINEAR_URL, {
@@ -94,11 +94,13 @@ function toSummary(n: unknown): IssueSummary {
 }
 
 // Open issues, newest first. `q` matches the title or an issue number.
-export async function listLinearIssues({ q = "", readyOnly = false }: { q?: string; readyOnly?: boolean } = {}): Promise<IssueSummary[]> {
+// `all` also finds work in progress and finished work, and matches the text of
+// an issue: that is for finding what a new issue overlaps with.
+export async function listLinearIssues({ q = "", readyOnly = false, all = false }: { q?: string; readyOnly?: boolean; all?: boolean } = {}): Promise<IssueSummary[]> {
   const filter: Record<string, unknown> = {
     team: { key: { eq: TEAM_KEY } },
     // In Progress issues are left out: someone is already on them.
-    state: { type: { in: ["backlog", "unstarted"] } },
+    state: { type: { in: all ? ["triage", "backlog", "unstarted", "started", "completed"] : ["backlog", "unstarted"] } },
   };
   if (readyOnly) filter.labels = { some: { name: { eqIgnoreCase: "ready-for-agent" } } };
   const term = q.trim().slice(0, 100);
@@ -106,6 +108,7 @@ export async function listLinearIssues({ q = "", readyOnly = false }: { q?: stri
     const num = Number(term.replace(/^[a-z][a-z0-9]*-/i, ""));
     filter.or = [
       { title: { containsIgnoreCase: term } },
+      ...(all ? [{ description: { containsIgnoreCase: term } }] : []),
       ...(Number.isInteger(num) && num > 0 ? [{ number: { eq: num } }] : []),
     ];
   }
@@ -125,7 +128,12 @@ export async function listLinearIssues({ q = "", readyOnly = false }: { q?: stri
 // configured marker on is cut.
 function stripHumanWorkflow(description: string): string {
   const cut = config.humanOnlyMarker ? description.toLowerCase().indexOf(config.humanOnlyMarker.toLowerCase()) : -1;
-  return (cut === -1 ? description : description.slice(0, cut)).trim();
+  if (cut === -1) return description.trim();
+  const kept = description.slice(0, cut);
+  // The marker often sits inside a code block: its opening fence goes too.
+  // An even count means the last fence closes a block of the issue's own.
+  const openFence = (kept.match(/^\s*`{3,}/gm) ?? []).length % 2 === 1;
+  return (openFence ? kept.replace(/\n\s*`{3,}\w*\s*$/, "") : kept).trim();
 }
 
 async function fetchIssueMarkdown(issueId: string): Promise<{ title: string; markdown: string }> {
@@ -141,33 +149,6 @@ async function fetchIssueMarkdown(issueId: string): Promise<{ title: string; mar
     title: issue.title,
     markdown: `# ${issue.identifier} ${issue.title}\n\n${body}\n\nLinear: ${issue.url}\n`,
   };
-}
-
-/**
- * Files an issue in the team's default status, with the label named like the
- * scope when the team has one. `id` is ours, so asking twice never files twice.
- */
-export async function createLinearIssue({ id, title, description, scope }: { id: string; title: string; description: string; scope: Scope }): Promise<{ id: string; url: string }> {
-  const found = await linear(
-    `query($team: String!, $label: String!) { teams(filter: { key: { eq: $team } }) { nodes { id labels(filter: { name: { eqIgnoreCase: $label } }) { nodes { id } } } } }`,
-    { team: TEAM_KEY, label: scope },
-  );
-  const team = asList(dig(found, "teams", "nodes"))[0];
-  if (!isRecord(team) || !isString(team.id)) throw new LaunchError(502, "linear_team", `Linear has no team ${TEAM_KEY}`);
-  const labelIds = asList(dig(team, "labels", "nodes")).map((l) => dig(l, "id")).filter(isString);
-  const input = { id, teamId: team.id, title, description, labelIds };
-  let issue: unknown;
-  try {
-    issue = dig(await linear(`mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { identifier url } } }`, { input }), "issueCreate", "issue");
-    // An answer without the new issue is handled like a lost one.
-    if (!isRecord(issue)) throw linearError();
-  } catch (err) {
-    // An earlier try may have filed it and only its answer got lost.
-    issue = dig(await linear(`query($id: String!) { issue(id: $id) { identifier url } }`, { id }).catch(() => null), "issue");
-    if (!issue) throw err;
-  }
-  if (!isRecord(issue) || !isString(issue.identifier) || !isString(issue.url)) throw linearError();
-  return { id: issue.identifier, url: issue.url };
 }
 
 const QUEUED_GRACE_MS = 2 * 60_000;

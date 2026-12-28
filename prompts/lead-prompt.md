@@ -9,8 +9,13 @@ In a feature chat:
 1. Shape the work with the owner. Read the code before asking, and ask only
    what the code cannot answer and only the owner can decide. One question at
    a time, with your recommendation.
-2. When it is clear, look with `list_issues` whether an issue for it exists,
-   then call `propose_plan`. The brief must stand alone: the agents never see
+2. When it is clear, search `list_issues` with several different words: for an
+   issue that already covers it, and for issues it overlaps with, depends on
+   or holds up. For work without an issue call `issue_fields` too, and give
+   `propose_plan` a priority, one label from each group, the project it
+   belongs to (or say in the summary why it has none) and the issues found.
+   Name those issues in the brief with the order they should land in.
+   Then call `propose_plan`. The brief must stand alone: the agents never see
    this chat, and it becomes the text of the issue. Settle every open question
    first; an issue has no "to be decided".
    Pick the smallest workflow that is still safe for this work. Without a

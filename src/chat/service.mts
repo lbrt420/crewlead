@@ -60,11 +60,20 @@ export interface PlanRun {
   briefOnly?: boolean;
 }
 
-export interface IssueToFile {
+export interface IssueToFile extends Pick<Plan, "priority" | "labels" | "project" | "links"> {
   id: string;
   title: string;
   description: string;
   scope: Scope;
+}
+
+export interface FiledIssue {
+  id: string;
+  url: string;
+  // What the tracker holds, read back after filing.
+  filedAs?: string;
+  // What was asked for and is not on the issue.
+  missing?: string[];
 }
 
 export interface ChatServiceOptions {
@@ -72,7 +81,7 @@ export interface ChatServiceOptions {
   engine: Pick<LeadEngine, "say">;
   startRun: (o: PlanRun) => Promise<{ id: string }>;
   stopRunners?: ((ids: string[]) => Promise<Record<string, StopOutcome>>) | null;
-  fileIssue?: ((o: IssueToFile) => Promise<{ id: string; url: string }>) | null;
+  fileIssue?: ((o: IssueToFile) => Promise<FiledIssue>) | null;
   settled?: (run: RunRecord) => boolean;
   issueText?: (runId: string) => Promise<string | null>;
 }
@@ -89,8 +98,8 @@ export class ChatService {
   leading: Promise<unknown>;
 
   // startRun({ issueId, title, scope, workflowId, brief }) starts the agents and returns the run.
-  // fileIssue({ id, title, description, scope }) files it in the tracker and
-  // returns { id, url }. Null when there is no tracker.
+  // fileIssue(o) files it in the tracker and returns { id, url }, with what
+  // the tracker then held. Null when there is no tracker.
   // settled(run): its process is gone, so its PR and cleanup are finished too.
   // stopRunners(ids) ends programs on this computer and returns { id: outcome }.
   // issueText(runId): the task the agents of a run got, or null.
@@ -251,15 +260,20 @@ export class ChatService {
 
   async file(id: string, plan: Plan): Promise<Plan> {
     if (!this.fileIssue) throw new ChatError(503, "no_tracker", "No issue tracker is set up");
-    const issue = await this.fileIssue({ id: plan.fileKey ?? plan.id, title: taggedTitle(plan), description: `${plan.summary}\n\n${plan.brief}`, scope: plan.scope });
-    const filed: Plan = { ...plan, status: "filed", issueId: issue.id, issueUrl: issue.url };
+    // Only a plan for a new issue carries these.
+    const fields = plan.priority ? { priority: plan.priority, labels: plan.labels, project: plan.project, links: plan.links } : {};
+    const issue = await this.fileIssue({ id: plan.fileKey ?? plan.id, title: taggedTitle(plan), description: `${plan.summary}\n\n${plan.brief}`, scope: plan.scope, ...fields });
+    // An earlier read back is about an issue that is gone.
+    const filed: Plan = { ...plan, status: "filed", issueId: issue.id, issueUrl: issue.url, filedAs: issue.filedAs };
     await this.store.update(id, (c) => {
       c.filed = filed;
       // The lead may have proposed a change meanwhile: it is about this issue.
       if (c.plan?.id === plan.id) c.plan = filed;
       else if (c.plan && !c.plan.issueId) Object.assign(c.plan, { issueId: issue.id, issueUrl: issue.url });
     });
-    await this.store.add(id, { role: "note", text: `Filed as ${issue.id}` });
+    // The owner asked for these fields: a gap is said, not left to be found.
+    const gaps = issue.missing?.length ? `. Not set: ${issue.missing.join(", ")}` : "";
+    await this.store.add(id, { role: "note", text: `Filed as ${issue.id}${issue.filedAs ? `: ${issue.filedAs}` : ""}${gaps}` });
     return filed;
   }
 
@@ -269,7 +283,7 @@ export class ChatService {
     return this.store.update(id, (c) => {
       c.filed = null;
       if (!c.plan || c.plan.issueId !== plan.issueId) return;
-      Object.assign(c.plan, { status: "waiting", issueId: null, issueUrl: null, fileKey: randomUUID() });
+      Object.assign(c.plan, { status: "waiting", issueId: null, issueUrl: null, filedAs: undefined, fileKey: randomUUID() });
     });
   }
 

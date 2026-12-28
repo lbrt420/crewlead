@@ -5,8 +5,9 @@
 
 import { namedSteps, stepsLine } from "../../public/workflow-rules.js";
 import { errorText, isRecord, isScope, SCOPES } from "../lib/guards.mts";
+import { isPriority, pickLabels, PRIORITIES } from "../lib/issue-text.mts";
 import type { WorkflowStore } from "../workflows.mts";
-import type { Chat, ChatAction, ChatKind, IssueSummary, Plan, RunnerList, RunRecord } from "../types.mts";
+import type { Chat, ChatAction, ChatKind, IssueSummary, Plan, RunnerList, RunRecord, TrackerFields } from "../types.mts";
 import { countOwnAttempt } from "./service.mts";
 import type { ChatStore } from "./store.mts";
 
@@ -39,6 +40,7 @@ interface Tool {
 
 const str = (description: string): TextSpec => ({ type: "string", description });
 const list = (description: string): ListSpec => ({ type: "array", items: { type: "string" }, minItems: 1, maxItems: 40, description });
+const ISSUE_IDS = "Issue ids from list_issues.";
 const obj = (properties: InputSchema["properties"], required: string[] = []): InputSchema => ({ type: "object", properties, required, additionalProperties: false });
 
 const TOOLS: Record<string, Tool> = {
@@ -52,10 +54,21 @@ const TOOLS: Record<string, Tool> = {
         summary: str("What the owner reads before saying OK: at most 5 short lines."),
         brief: str("The full task for the agents, in markdown: goal, decisions made with the owner, acceptance steps. They see nothing else of this chat."),
         workflow: str("Name of the workflow that fits, from list_workflows. Left out, it is the owner's default. The owner can change it on the card."),
-        issue_id: str("Tracker issue this work is for, only if there is one."),
+        issue_id: str("Tracker issue this work is for, only if there is one. The fields below are for a new issue and are ignored with it."),
+        priority: { type: "string", enum: PRIORITIES, description: "How urgent the new issue is." },
+        labels: list("Labels for the new issue: exactly one from each group issue_fields lists."),
+        project: str("Project for the new issue, a name from issue_fields. Left out, it gets the default issue_fields names; if that is none, say in the summary why it has no project."),
+        related: list(`Issues about the same area that this one neither waits for nor holds up. ${ISSUE_IDS}`),
+        blocked_by: list(`Issues that must land before this one. ${ISSUE_IDS}`),
+        blocks: list(`Issues that wait for this one. ${ISSUE_IDS}`),
       },
       ["title", "scope", "summary", "brief"],
     ),
+  },
+  issue_fields: {
+    kinds: ["feature"],
+    description: "What a new issue can get, read from the tracker now: priorities, label groups, open projects, and the status, assignee and cycle every issue gets by itself. Call it before propose_plan for work that has no issue yet.",
+    inputSchema: obj({}),
   },
   list_workflows: { kinds: ["feature"], description: "The owner's workflows: which steps the agents go through.", inputSchema: obj({}) },
   run_status: {
@@ -77,7 +90,7 @@ const TOOLS: Record<string, Tool> = {
   },
   list_issues: {
     kinds: ["feature", "general"],
-    description: "Open issues in the tracker.",
+    description: "Issues in the tracker, with their status: open ones, ones in progress and finished ones. A query also matches the text of an issue. Search with several different words before filing something new, to find what it overlaps with or depends on.",
     inputSchema: obj({ query: str("Words in the title, or an issue number.") }),
   },
   note_to_agents: {
@@ -171,6 +184,30 @@ export function runSummary(run: RunRecord) {
   };
 }
 
+// How a new issue is filed, as the lead named it. Refused while a choice the
+// owner's settings ask for is missing, so no issue is filed half empty.
+async function newIssueFields(deps: ToolDeps, args: ToolArgs, fields: TrackerFields): Promise<Pick<Plan, "priority" | "labels" | "project" | "links">> {
+  const priority = args.text.priority;
+  if (!isPriority(priority)) throw new ToolError(`priority is required for a new issue: ${PRIORITIES.join(", ")}`);
+  let labels: string[];
+  try {
+    labels = pickLabels(fields.labels, args.lists.labels ?? []);
+  } catch (err) {
+    throw new ToolError(`${errorText(err)}. See issue_fields.`);
+  }
+  const wanted = args.text.project;
+  const project = wanted ? fields.projects.find((p) => p.name.toLowerCase() === wanted.toLowerCase()) : null;
+  if (wanted && !project) throw new ToolError(`There is no open project named "${wanted}". See issue_fields.`);
+  const ids = (key: string) => (args.lists[key] ?? []).map((id) => id.toUpperCase());
+  const links = { related: ids("related"), blockedBy: ids("blocked_by"), blocks: ids("blocks") };
+  const all = Object.values(links).flat();
+  const bad = all.find((id) => !deps.issueIdRe.test(id));
+  if (bad) throw new ToolError(`${bad} is not a tracker issue id`);
+  if (new Set(all).size !== all.length) throw new ToolError("An issue can be linked one way only: related, blocked_by or blocks");
+  // The card shows what is filed, so the owner's default is settled here.
+  return { priority, labels, project: project?.name ?? fields.project, links };
+}
+
 /** What the tools reach the rest of the portal through. */
 export interface ToolDeps {
   store: ChatStore;
@@ -184,6 +221,8 @@ export interface ToolDeps {
   };
   runners(): Promise<RunnerList>;
   issues(query: string): Promise<IssueSummary[]>;
+  // Null without a tracker: a plan then needs no issue fields.
+  issueFields?: (() => Promise<TrackerFields>) | null;
   issueIdRe: RegExp;
   openChat(o: { title: string; text: string }): Promise<Chat>;
   newId(): string;
@@ -214,7 +253,13 @@ export async function callTool(deps: ToolDeps, chatId: string, name: unknown, ra
     if (issueId && !deps.issueIdRe.test(issueId)) throw new ToolError("issue_id is not a tracker issue id");
     const scope = need("scope");
     if (!isScope(scope)) throw new ToolError(`scope must be one of: ${SCOPES.join(", ")}`);
+    // An issue that exists keeps its own fields.
+    // A changed plan for the issue this chat filed keeps what was filed, in
+    // case that issue is deleted and this plan has to be filed in its place.
+    const kept = ({ priority, labels, project, links }: Plan) => (priority ? { priority, labels, project, links } : {});
+    const fields = issueId ? {} : chat.filed ? kept(chat.filed) : deps.issueFields ? await newIssueFields(deps, args, await deps.issueFields()) : {};
     const plan: Plan = {
+      ...fields,
       id: deps.newId(),
       title: need("title").slice(0, 160),
       scope,
@@ -233,6 +278,10 @@ export async function callTool(deps: ToolDeps, chatId: string, name: unknown, ra
     });
     await deps.store.add(chatId, { role: "plan", planId: plan.id, text: plan.summary });
     return "The plan card is on the owner's screen. End your turn now and wait for their answer.";
+  }
+  if (name === "issue_fields") {
+    if (!deps.issueFields) throw new ToolError("No issue tracker is set up");
+    return JSON.stringify(await deps.issueFields(), null, 1);
   }
   if (name === "run_status") {
     const id = chat.kind === "feature" ? chat.runId : args.text.run_id?.toUpperCase();
