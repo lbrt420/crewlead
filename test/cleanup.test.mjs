@@ -199,6 +199,8 @@ test("the databases run as their own user with nothing extra, on the network the
     assert.match(text, /--label crewlead\.run=ABC-12 --label crewlead\.role=service --label crewlead\.instance=[0-9a-f]{12} /);
     assert.match(text, /--pids-limit \d+ --memory (\S+) --memory-swap \1 /);
     assert.ok(args.includes(image));
+    // Mongo dies with Docker's default of 1024 open files once tests make a few databases.
+    assert.equal(/--ulimit nofile=64000:64000 /.test(text), kind === "mongo");
     // No port is ever published, and every data volume carries the run's label.
     assert.ok(!args.some((a) => a === "-p" || a === "--publish" || a === "--privileged"));
     const mounts = args.filter((a, i) => args[i - 1] === "--mount");

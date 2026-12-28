@@ -29,8 +29,8 @@ export function serviceNames(issueId: string) {
 const IMAGES = {
   // Each runs as the image's own user from the first moment. The stock entry
   // script starts as root and steps down, which needs capabilities.
-  mongo: { image: "mongo:7", user: "mongodb", memory: "1g", cpus: "1", pids: "1024", data: ["/data/db", "/data/configdb"], args: ["--quiet"] },
-  redis: { image: "redis:7-alpine", user: "redis", memory: "256m", cpus: "0.5", pids: "128", data: ["/data"], args: [] as string[] },
+  mongo: { image: "mongo:7", user: "mongodb", memory: "1g", cpus: "1", pids: "1024", files: "64000", data: ["/data/db", "/data/configdb"], args: ["--quiet"] },
+  redis: { image: "redis:7-alpine", user: "redis", memory: "256m", cpus: "0.5", pids: "128", files: "", data: ["/data"], args: [] as string[] },
 } as const;
 
 /** The `docker run` arguments of one service. Pure, so tests can read them. */
@@ -53,6 +53,9 @@ export function serviceRunArgs(o: { kind: keyof typeof IMAGES; name: string; net
     // Same as memory: no swap on top of the cap.
     "--memory-swap", s.memory,
     "--cpus", s.cpus,
+    // Mongo keeps a file open per collection and index. Docker's default of
+    // 1024 runs out once a test suite makes a few databases, and Mongo exits.
+    ...(s.files ? ["--ulimit", `nofile=${s.files}:${s.files}`] : []),
     // The images declare these as volumes. Named here so they carry the run's
     // label: a volume a crash left behind can then be found and removed.
     ...s.data.flatMap((dst) => ["--mount", `type=volume,dst=${dst},volume-label=${run},volume-label=${INSTANCE_LABEL}`]),
