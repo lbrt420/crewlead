@@ -8,6 +8,7 @@ import { readdir, readFile, rename, stat, writeFile, mkdir } from "node:fs/promi
 import path from "node:path";
 import { promisify } from "node:util";
 import { LOCAL_PREFIX, baseRef, branchFor, config, configDir, dataDir, issueIdRe, toolDir } from "../config.mts";
+import { sweepSharedMongo } from "../lib/services.mts";
 import { MODELS } from "../models.mts";
 import { roundsOf } from "../../public/workflow-rules.js";
 import { initialPhases, openOf, scopeOf, stepsToSkip, wasBuilt } from "../pipeline.mts";
@@ -311,6 +312,9 @@ export async function sweepLeftovers({ repoRoot, runsDir }: { repoRoot: string; 
       if (c.action === "removed") lines.push(`removed the clone of ${c.id} (${c.reason})`);
       else if (c.reason !== "its run is alive") lines.push(`kept the clone of ${c.id}: ${c.reason}`);
     }
+    // First: a dead run's network cannot go while the shared Mongo sits on it.
+    // Also with the setting off: one may be left from when it was on.
+    for (const net of sweepSharedMongo(ids)) lines.push(`took the shared Mongo off ${net}`);
     const docker = await sweepDocker({ live: ids, issueIdRe });
     const aged = await sweepAged({ days: config.sandbox.cleanupDays, live: ids, dataDir, issueIdRe });
     lines.push(...reportLines(docker, aged));

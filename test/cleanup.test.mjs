@@ -10,7 +10,7 @@ import { legacyRunOf, parseListing, pickLeftovers, reportLines, sweepAged, sweep
 import { buildEgressEnv, sandboxEgressEnv, withoutCredentials } from "../src/lib/egress.mts";
 import { sandboxFilters, sandboxHardening } from "../src/lib/hardening.mts";
 import { INSTANCE_TAG } from "../src/lib/labels.mts";
-import { serviceNames, serviceRunArgs } from "../src/lib/services.mts";
+import { serviceNames, serviceRunArgs, sharedDbName, sharedMongoName } from "../src/lib/services.mts";
 
 const ID = /^(ABC|CHAT)-\d+$/;
 const NOW = Date.parse("2026-01-10T12:00:00Z");
@@ -206,6 +206,21 @@ test("the databases run as their own user with nothing extra, on the network the
     const mounts = args.filter((a, i) => args[i - 1] === "--mount");
     assert.ok(mounts.length >= 1 && mounts.every((m) => /^type=volume,dst=\/data[\w/]*,volume-label=crewlead\.run=ABC-12,volume-label=crewlead\.instance=[0-9a-f]{12}$/.test(m)));
   }
+});
+
+test("the shared Mongo belongs to no run, answers to the run's old name and gives each run a database", () => {
+  const args = serviceRunArgs({ kind: "mongo", name: sharedMongoName(), network: "sc-abc-12-inner", runId: null, alias: "sc-abc-12-mongo" });
+  const text = args.join(" ");
+  assert.equal(sharedMongoName(), `sc-${INSTANCE_TAG}-shared-mongo`);
+  // A run label would let the cleanup after one dead run remove it under the others.
+  assert.ok(!text.includes("crewlead.run="));
+  assert.match(text, /--network sc-abc-12-inner --network-alias sc-abc-12-mongo --label crewlead\.role=service --label crewlead\.instance=/);
+  assert.match(text, /--cap-drop ALL --security-opt no-new-privileges/);
+  assert.match(text, /--memory 2g --memory-swap 2g /);
+  assert.match(text, /--ulimit nofile=64000:64000 /);
+  assert.ok(!args.some((a) => a === "-p" || a === "--publish"));
+  assert.equal(sharedDbName("ABC-12"), "agent_abc_12");
+  assert.notEqual(sharedDbName("ABC-12"), sharedDbName("ABC-13"));
 });
 
 test("the build container gets its gateway's proxy, and never a secret", () => {

@@ -61,7 +61,7 @@ Coding agents run commands. An agent that reads a poisoned issue, web page or pa
 
 - A private clone of your repo at the base branch. One commit of history by default (`sandbox.cloneDepth`).
 - The folders you list in the config, read only.
-- A database of its own, if you turn that on.
+- A database of its own, if you turn that on. With `"sharedMongo": true` under `"services"` all runs use one Mongo instead, each with its own database name. That is lighter, but runs are then not walled off from each other's data.
 
 **What a sandbox never gets**
 

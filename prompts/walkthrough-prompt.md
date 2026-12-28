@@ -29,6 +29,9 @@ Extra instructions for this step, also from the owner:
 - The branch's code and its installed dependencies.
 - Private, empty databases for this run only, when the project uses them:
   `$AGENT_MONGO_URI`, `$AGENT_REDIS_URL`. Never use any other database.
+  Other runs may share the Mongo server: stay in the database named in the
+  address, name any extra one with that name and `_` as its start, and never drop or
+  list databases that are not yours.
 - {{DEVICE}}
 
 # How to check

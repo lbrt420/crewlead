@@ -46,6 +46,12 @@ its own time limit (`phone.buildMinutes`).
 
 The run's databases run as their image's own user, with no capabilities.
 
+With `"services": { "mongo": true, "sharedMongo": true }` there is one Mongo
+for all runs (capped at 2 GB). It joins each run's closed network, each run
+gets its own database name (`agent_abc_12`), and it is removed with its data
+when the last run leaves. It has no logins: a run can reach another run's
+data, so agents are told to stay in their own database.
+
 ## Cleanup
 
 When the server starts, and before every run, crewlead removes what runs left

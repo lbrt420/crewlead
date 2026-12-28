@@ -40,6 +40,8 @@ export interface SandboxConfig extends LimitsConfig {
 
 export interface ServicesConfig {
   mongo: boolean;
+  /** One Mongo for all runs instead of one per run. Needs "mongo". */
+  sharedMongo: boolean;
   redis: boolean;
   env: Record<string, string>;
 }

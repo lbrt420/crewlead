@@ -254,6 +254,7 @@ export function checkConfig(raw: unknown): Config {
     services: {
       ...rawServices,
       mongo: field(rawServices, "mongo", "services.mongo", isBoolean, "true or false", false),
+      sharedMongo: field(rawServices, "sharedMongo", "services.sharedMongo", isBoolean, "true or false", false),
       redis: field(rawServices, "redis", "services.redis", isBoolean, "true or false", false),
       // The sandbox gets text either way.
       env: Object.fromEntries(Object.entries(field(rawServices, "env", "services.env", isEnvMap, "an object of texts", {})).map(([k, v]) => [k, String(v)])),
